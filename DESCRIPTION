@@ -2,10 +2,20 @@ Package: datasus
 Title: An Interface for the Brazilian Public Healthcare Datasets (DATASUS)
 Version: 0.1
 Authors@R: person("Daniela", "Petruzalek", email = "daniela.petruzalek@gmail.com", role = c("aut", "cre"))
-Description: This package is a collection of helper functions that allows quick access to the data made available by the Brazilian Ministry of Health about the Public Healthcare in Brazil.
+Description: Collection of helper functions for downloading and reading public healthcare datasets published by the Brazilian Ministry of Health (DATASUS).
+URL: https://github.com/danicat/datasus
+BugReports: https://github.com/danicat/datasus/issues
 Depends:
-    R (>= 3.3.1), read.dbc (>= 1.0.4)
+    R (>= 4.1.0)
+Imports:
+    read.dbc (>= 1.2.0),
+    utils
+Remotes:
+    danicat/read.dbc
+Suggests:
+    dplyr,
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
 License: GPL-3
 Encoding: UTF-8
-LazyData: true
 RoxygenNote: 5.0.1

@@ -9,4 +9,3 @@
 *.xml
 *.txt
 data/*
-.Rbuildignore
