@@ -12,7 +12,7 @@
 
 - **Layer 1 (Distribution):** A thin, binary-safe downloader and local cache (`bh_fetch()`) that eliminates FTP and Windows corruption bugs, resolves files through a configurable cache directory (`bh_cache_dir()`) and vendor-neutral ordered source chain (`bh_sources()`), and returns raw `.dbc` file paths with provenance metadata or untouched tibbles.
 - **Layer 2 (Harmonization):** English-first, tidyverse-friendly loaders (`bh_mortality()`, `bh_births()`, `bh_hospitalizations()`, `bh_facilities()`, `bh_outpatient()`) that auto-fetch via Layer 1 by default (with explicit fail-fast offline support) and harmonize columns using declarative, era-aware schema tables.
-- **Public Mirror (HEA-0002):** Publish an immutable Tier 1 raw `.dbc` archive with SHA-256 manifests alongside optional, versioned Tier 2 harmonized Parquet views, using an egress-safe hosting setup so maintainer costs stay predictable.
+- **Public Mirror (HEA-0002):** Publish an immutable Tier 1 raw `.dbc` archive with SHA-256 manifests (using an egress-safe hosting setup so maintainer costs stay predictable), with optional versioned Tier 2 harmonized Parquet views deferred outside the v1 R package API contract.
 
 Approve or adjust these decisions before implementation starts:
 
@@ -144,8 +144,9 @@ bh_fetch(system = c("sim", "sinasc", "sih", "cnes", "sia"),
          read = FALSE)
 ```
 
-- Always fetches Tier 1 raw `.dbc` files in binary mode via `curl` with retries, `.dbc`/`.DBC` case fallback, and atomic `.tmp` rename. Layer 1 never reads Tier 2 harmonized Parquet.
-- Returns a **provenance tibble** (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) when `read = FALSE` (default), or the raw, untouched tibble from `read.dbc::read.dbc()` when `read = TRUE`. Because `bh_fetch()` returns provenance as a standard tibble, researchers can save it directly for their Methods section without relying on custom tibble attributes that `dplyr` verbs silently strip.
+- Always fetches Tier 1 raw `.dbc` files in binary mode via `curl` with retries, `.dbc`/`.DBC` case fallback, and atomic `.tmp` rename.
+- Returns a **provenance tibble** (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) when `read = FALSE` (default, bypassing `read.dbc` entirely), or the raw, untouched tibble from `read.dbc::read.dbc()` when `read = TRUE`. Because `bh_fetch()` returns provenance as a standard tibble, researchers can save it directly for their Methods section without relying on custom tibble attributes that `dplyr` verbs silently strip.
+- **Provenance on cache and local/NFS hits:** Remote downloads write an atomic JSON sidecar (`<file>.dbc.meta.json`) beside the cached `.dbc` file so subsequent cache hits preserve `source`, `source_url`, `sha256`, and `fetched_at`. On cold cache hits without a sidecar (for example, manually copied `.dbc` files) or read-only local/NFS hits from `bh_sources()`, `bh_fetch()` computes `sha256` from the file on disk and returns typed `NA` for `source_url` (`NA_character_`) and `fetched_at` (`as.POSIXct(NA_real_, tz = "UTC")`) rather than guessing from filesystem `mtime`.
 - **National SIM sub-datasets (`fetal`, `infant`, `maternal`, `external`):** DATASUS publishes these as national files (`DOFET`, `DOINF`, `DOMAT`, `DOEXT`) rather than per-state files. `bh_fetch()` downloads the national file once (`state = "BR"` in the provenance tibble) and warns if a caller explicitly passes a subset of `states`.
 
 #### Layer 2: Harmonized Domain Loaders
@@ -257,25 +258,24 @@ Each system ships an internal schema table (also exposed directly via `bh_dictio
 
 ### Lookup Chain and Personal Mirror Support
 
-Model every fetch as a cache check followed by an ordered, vendor-neutral `sources` chain. Layer 1 (`bh_fetch()`) always resolves **Tier 1 immutable raw `.dbc` files**; optional **Tier 2 harmonized Parquet** files are read exclusively by Layer 2 via `arrow` so harmonized data never leaks into Layer 1 raw output:
+Model every fetch as a cache check followed by an ordered, vendor-neutral `sources` chain. In v1, both Layer 1 (`bh_fetch()`) and Layer 2 (`bh_mortality()`, etc.) read exclusively from **Tier 1 immutable raw `.dbc` files**; `bh_fetch(..., read = FALSE)` returns file paths and provenance without invoking `read.dbc`:
 
 ```mermaid
 flowchart LR
     U1["Layer 1: bh_fetch()"] --> C{"1. Writable cache?<br/>bh_cache_dir()"}
-    C -- Hit --> R1["read.dbc (.dbc)"]
+    C -- Hit --> F["Resolved .dbc path"]
     C -- Miss --> S["2. Ordered bh_sources()<br/>default: c('mirror', 'ftp')"]
-    S -- "Local/NFS dir" --> R1
-    S -- "Public Mirror (Tier 1 .dbc)<br/>or custom HTTPS" --> A["Atomic write to cache<br/>+ SHA-256 check"]
+    S -- "Local/NFS dir" --> F
+    S -- "Public Mirror (Tier 1 .dbc)<br/>or custom HTTPS" --> A["Atomic write to cache<br/>+ SHA-256 + sidecar"]
     S -- "DATASUS FTP" --> A
-    A --> R1
-    R1 -- "read = FALSE" --> PROV["Provenance tibble<br/>(paths, URLs, SHA-256)"]
-    R1 -- "read = TRUE" --> RAW["Raw tibble"]
+    A --> F
+    F -- "read = FALSE" --> PROV["Provenance tibble<br/>(paths, URLs, SHA-256)"]
+    F -- "read = TRUE" --> R1["read.dbc (.dbc)"]
+    R1 --> RAW["Raw tibble"]
 
-    U2["Layer 2: bh_mortality(), etc."] -- "Default (.dbc)" --> U1
+    U2["Layer 2: bh_mortality(), etc."] --> U1
     RAW --> N["Declarative schema normalizer<br/>UTF-8, types, aliases, state, lang, labels"]
     N --> T["Harmonized tibble"]
-    U2 -. "Optional fast path<br/>(Public Mirror Tier 2 Parquet + arrow)" .-> P["arrow column projection"]
-    P -.-> T
 ```
 
 **How personal and lab mirrors work without extra API surface:**
@@ -317,7 +317,7 @@ Storage is inexpensive; **public internet egress (`$0.08–$0.12/GiB` on GCS aft
 Publishing pre-cleaned data on the HEA-0002 mirror solves multi-year schema headaches and dramatically speeds up large queries (especially SIA and SIH), **provided the mirror follows a strict two-tier model** (matching the Bronze/Silver pattern used by IPUMS and modern data lakehouses):
 
 1. **Tier 1 — Immutable Raw Archive (Never Replaced):** Byte-for-byte copies of the official DATASUS `.dbc` files, recorded with SHA-256 checksums and fetch timestamps. This guarantees every study can audit or replicate official Ministry of Health / TabNet numbers against untouched source files.
-2. **Tier 2 — Versioned Harmonized Views / Parquet:** Pre-built Parquet files (or SQL/DuckDB views defined over Parquet) generated by an **open-source, deterministic, versioned pipeline** (e.g., `v1`), applying *only* lossless structural harmonization. Researchers can cite the exact schema version in their Methods section, inspect the transformation rules in Git, or switch to Tier 1 raw files with one argument.
+2. **Tier 2 — Versioned Harmonized Views / Parquet (Optional, Post-v1 in R Package):** Pre-built Parquet files (or SQL/DuckDB views defined over Parquet) generated by an **open-source, deterministic, versioned pipeline** (e.g., `v1`), applying *only* lossless structural harmonization so researchers can cite the exact schema version in their Methods section and inspect every rule in Git. **Scope boundary:** Tier 2 Parquet is outside the v1 Layer 2 R package API contract—in v1, all Layer 2 loaders harmonize locally from Tier 1 `.dbc` files fetched through Layer 1. If HEA-0002 publishes Tier 2 Parquet views, researchers can query them directly over HTTPS with `arrow` or DuckDB, and a future package release can add an explicit opt-in format argument without changing the v1 default.
 
 | Transformation | Safe in Harmonized Views? | Why |
 | :--- | :--- | :--- |
@@ -329,7 +329,7 @@ Publishing pre-cleaned data on the HEA-0002 mirror solves multi-year schema head
 | Imputing missing values or recoding ICD-9 to ICD-10 | **No** | Methodological choice that varies by study design |
 | Filtering provisional vs. consolidated records silently | **No** | Must be explicit so researchers know what period they analyzed |
 
-**Bonus for large systems (SIA/SIH):** Reading Tier 2 Parquet over HTTPS with `arrow` (kept in `Suggests`, never a hard dependency) supports column projection, letting researchers pull 5 columns from a massive outpatient table without downloading or decompressing the full `.dbc` file.
+**Why Tier 2 helps for large systems (SIA/SIH):** If HEA-0002 publishes Tier 2 Parquet views, querying them directly over HTTPS with `arrow` or DuckDB supports column projection, letting researchers pull 5 columns from a massive outpatient table without downloading or decompressing the full `.dbc` file.
 
 ### Pluggable Backend Contract
 
@@ -343,7 +343,7 @@ Remote discovery and listing details for the `"mirror"` backend are deferred unt
 ### Local Cache Policy
 
 - **Location:** Resolves in order: `options(brazilhealth.cache_dir)` (set by `bh_cache_dir()`), `BRAZILHEALTH_CACHE_DIR` environment variable, then `tools::R_user_dir("brazilhealth", "cache")`.
-- **Layout:** `<cache>/<system>/<dataset>/<year>/<file>.dbc` (identical to the personal mirror layout so directories can be copied or shared directly).
+- **Layout:** `<cache>/<system>/<dataset>/<year>/<file>.dbc` (identical to the personal mirror layout so directories can be copied or shared directly), with an optional `<file>.dbc.meta.json` sidecar written on remote downloads to retain `source`, `source_url`, `sha256`, and `fetched_at` across cache hits. Cold cache hits without a sidecar and read-only local/NFS directory hits return `source_url = NA_character_` and `fetched_at = as.POSIXct(NA_real_, tz = "UTC")` while computing `sha256` from disk.
 - **Provisional-year staleness:** DATASUS publishes recent years as provisional files and replaces them in place when final data are consolidated (typically 12 to 18 months later). Because the cache does not auto-expire files, users re-fetching recent provisional years should pass `cache = "refresh"` or run `bh_cache_clear()`.
 - **Safety:** Never writes to the user's working directory or home directory unless explicitly configured.
 
@@ -389,7 +389,7 @@ Peer-reviewed researchers will only cite a third-party mirror if they can **audi
 Keep `Imports` lean so binary builds on r-universe stay fast across Linux, macOS, and Windows:
 
 - **`Imports`:** `read.dbc (>= 1.2.0)`, `tibble`, `curl`, `cli`, `rlang`, `vctrs`, `tools`, `utils`
-- **`Suggests`:** `dplyr`, `arrow`, `testthat (>= 3.0.0)`, `withr`, `knitr`, `rmarkdown`
+- **`Suggests`:** `dplyr`, `testthat (>= 3.0.0)`, `withr`, `knitr`, `rmarkdown`
 - **Minimum R version:** `R (>= 4.1.0)` (matches current `DESCRIPTION` and enables native pipe `|>`).
 
 ### Testing Strategy
@@ -417,7 +417,7 @@ Keep `Imports` lean so binary builds on r-universe stay fast across Linux, macOS
 1. **Milestone 1 — Layer 1 Engine, Source Chain & SIM (v0.2.0):** Package rename, pluggable `mirror` + `ftp` + local/HTTPS source chain (`bh_sources()`), XDG cache (`bh_cache_dir()`), `bh_fetch()` provenance tibble, fail-fast offline mode (`cache = "local"` and `options(brazilhealth.offline = TRUE)`), declarative schema engine, `bh_mortality()`, `bh_dictionary()`, `bh_states()`, `bh_municipalities()`, offline test suite, and r-universe publication.
 2. **Milestone 2 — SINASC & SIH (v0.3.0):** Add `bh_births()` and `bh_hospitalizations()` with multi-month download progress and memory-safe column selection.
 3. **Milestone 3 — CNES & SIA (v0.4.0):** Add `bh_facilities()` and `bh_outpatient()`, including large-file handling guidance for SIA.
-4. **Milestone 4 — HEA-0002 Public Mirror & Vignettes (v1.0.0):** Enable public mirror backend with SHA-256 manifest verification (Tier 1 raw `.dbc`, plus optional Tier 2 harmonized Parquet via `arrow`), publish `TRUST.md` and Zenodo DOI, and ship English-first researcher vignettes.
+4. **Milestone 4 — HEA-0002 Public Mirror & Vignettes (v1.0.0):** Enable public mirror backend with SHA-256 manifest verification (Tier 1 raw `.dbc`), publish `TRUST.md` and Zenodo DOI, and ship English-first researcher vignettes. (Optional Tier 2 Parquet support in Layer 2 remains post-v1 pending the HEA-0002 decision.)
 
 ---
 

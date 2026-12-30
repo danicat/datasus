@@ -37,6 +37,9 @@ bh_resolve_cache_mode <- function(cache = c("use", "refresh", "local", "none")) 
 #   - http(s)://...    -> trailing slashes stripped (never passed to path.expand())
 #   - local/NFS path   -> expanded via path.expand()
 bh_normalize_source <- function(x) {
+  if (!is.character(x) || length(x) != 1L || is.na(x)) {
+    stop("Source entries must be non-empty strings.", call. = FALSE)
+  }
   x <- trimws(x)
   if (!nzchar(x)) {
     stop("Source entries must be non-empty strings.", call. = FALSE)
@@ -51,15 +54,37 @@ bh_normalize_source <- function(x) {
   path.expand(x)
 }
 
+bh_normalize_sources <- function(sources) {
+  if (!is.character(sources) || length(sources) == 0L) {
+    stop("sources must be a non-empty character vector.", call. = FALSE)
+  }
+  vapply(sources, bh_normalize_source, character(1), USE.NAMES = FALSE)
+}
+
+bh_validate_cache_dir <- function(path, label = "path") {
+  if (!is.character(path) || length(path) != 1L || is.na(path)) {
+    stop(sprintf("%s must be a single non-empty string.", label), call. = FALSE)
+  }
+  path <- trimws(path)
+  if (!nzchar(path)) {
+    stop(sprintf("%s must be a single non-empty string.", label), call. = FALSE)
+  }
+  path.expand(path)
+}
+
 # =============================================================================
 # 1. Layer 1: Distribution and Raw Access (Tier 1 Raw .dbc Only)
 # =============================================================================
 
 # Binary-safe downloader and cache wrapper over bh_cache_dir() and ordered
-# bh_sources(). Always fetches Tier 1 immutable raw .dbc files (never Tier 2
-# harmonized Parquet). Returns a provenance tibble (system, dataset, year,
-# month, state, path, source, source_url, sha256, fetched_at) when read = FALSE,
-# or the untouched raw tibble from read.dbc::read.dbc() when read = TRUE.
+# bh_sources(). Always fetches Tier 1 immutable raw .dbc files. Returns a
+# provenance tibble (system, dataset, year, month, state, path, source,
+# source_url, sha256, fetched_at) when read = FALSE (bypassing read.dbc), or
+# the untouched raw tibble from read.dbc::read.dbc() when read = TRUE.
+# Remote downloads write a <file>.dbc.meta.json sidecar in bh_cache_dir() so
+# warm cache hits preserve source_url and fetched_at; cold cache hits without
+# a sidecar and read-only local/NFS hits return typed NA for source_url and
+# fetched_at while computing sha256 from disk.
 #
 # For national SIM sub-datasets ("fetal", "infant", "maternal", "external"),
 # DATASUS publishes national files rather than per-state files: bh_fetch()
@@ -77,7 +102,7 @@ bh_fetch <- function(
 ) {
   system <- match.arg(system)
   cache <- bh_resolve_cache_mode(cache)
-  sources <- vapply(sources, bh_normalize_source, character(1), USE.NAMES = FALSE)
+  sources <- bh_normalize_sources(sources)
   stop("Design mockup only; not implemented yet.", call. = FALSE)
 }
 
@@ -229,7 +254,7 @@ bh_load <- function(
   system <- match.arg(system)
   lang <- match.arg(lang)
   cache <- bh_resolve_cache_mode(cache)
-  sources <- vapply(sources, bh_normalize_source, character(1), USE.NAMES = FALSE)
+  sources <- bh_normalize_sources(sources)
   stop("Design mockup only; not implemented yet.", call. = FALSE)
 }
 
@@ -268,16 +293,16 @@ bh_municipalities <- function(lang = c("en", "pt")) {
 bh_cache_dir <- function(path = NULL) {
   if (is.null(path)) {
     opt <- getOption("brazilhealth.cache_dir")
-    if (!is.null(opt) && nzchar(opt)) {
-      return(opt)
+    if (!is.null(opt)) {
+      return(bh_validate_cache_dir(opt, "options(brazilhealth.cache_dir)"))
     }
     env <- Sys.getenv("BRAZILHEALTH_CACHE_DIR", unset = "")
     if (nzchar(env)) {
-      return(path.expand(env))
+      return(bh_validate_cache_dir(env, "BRAZILHEALTH_CACHE_DIR"))
     }
     return(tools::R_user_dir("brazilhealth", "cache"))
   }
-  expanded <- path.expand(path)
+  expanded <- bh_validate_cache_dir(path, "path")
   options(brazilhealth.cache_dir = expanded)
   invisible(expanded)
 }
@@ -295,20 +320,23 @@ bh_sources <- function(sources = NULL) {
   if (is.null(sources)) {
     opt <- getOption("brazilhealth.sources")
     if (!is.null(opt)) {
-      return(vapply(opt, bh_normalize_source, character(1), USE.NAMES = FALSE))
+      return(bh_normalize_sources(opt))
     }
     env <- Sys.getenv("BRAZILHEALTH_SOURCES", unset = "")
     if (nzchar(env)) {
       parts <- trimws(strsplit(env, ",", fixed = TRUE)[[1]])
       parts <- parts[nzchar(parts)]
-      return(vapply(parts, bh_normalize_source, character(1), USE.NAMES = FALSE))
+      if (length(parts) == 0L) {
+        stop(
+          "BRAZILHEALTH_SOURCES is set but contains no valid source entries.",
+          call. = FALSE
+        )
+      }
+      return(bh_normalize_sources(parts))
     }
     return(c("mirror", "ftp"))
   }
-  if (!is.character(sources) || length(sources) == 0L) {
-    stop("sources must be a non-empty character vector.", call. = FALSE)
-  }
-  normalized <- vapply(sources, bh_normalize_source, character(1), USE.NAMES = FALSE)
+  normalized <- bh_normalize_sources(sources)
   options(brazilhealth.sources = normalized)
   invisible(normalized)
 }
