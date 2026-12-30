@@ -1,8 +1,8 @@
 # Design Proposal: Modern R Interface for Brazilian Public Health Data (T-0264)
 
-**Status:** Revised proposal (addressing follow-up questions on FTP access, Layer 2 fetch behavior, GCS mirror design and cost, legal implications, researcher trust, and personal mirrors)  
+**Status:** Revised proposal (incorporating design review: vendor-neutral ordered sources, offline precedence, national SIM state handling, Tier 1/Tier 2 boundary, and provenance via `bh_fetch()`)  
 **Target distribution:** GitHub and r-universe (`danicat.r-universe.dev`)  
-**Scope:** Ground-up redesign covering SIM (mortality), SIH (hospital admissions), SINASC (live births), CNES (health facilities), and SIA (outpatient care), built on `read.dbc (>= 1.2.0)` and ready for the planned Google Cloud Storage mirror (HEA-0002).
+**Scope:** Ground-up redesign covering SIM (mortality), SIH (hospital admissions), SINASC (live births), CNES (health facilities), and SIA (outpatient care), built on `read.dbc (>= 1.2.0)` and ready for the planned public mirror (HEA-0002).
 
 ---
 
@@ -10,9 +10,9 @@
 
 **Recommendation:** Rebuild the package under an internationally recognizable, CRAN-safe name (`brazilhealth`, proposed) using an explicit **two-layer architecture**:
 
-- **Layer 1 (Distribution):** A thin, binary-safe downloader and local cache (`bh_fetch()`) that eliminates FTP and Windows corruption bugs, checks an optional **personal mirror** (`bh_mirror()`) before hitting the network, and returns raw `.dbc` files or untouched tibbles.
-- **Layer 2 (Harmonization):** English-first, tidyverse-friendly loaders (`bh_mortality()`, `bh_births()`, `bh_hospitalizations()`, `bh_facilities()`, `bh_outpatient()`) that auto-fetch via Layer 1 by default (with an explicit fail-fast `cache = "local"` mode) and harmonize columns using declarative, era-aware schema tables.
-- **Public Mirror (HEA-0002):** Publish an immutable raw `.dbc` archive with SHA-256 manifests alongside optional, versioned harmonized Parquet views, using an egress-safe hosting setup so maintainer costs stay predictable.
+- **Layer 1 (Distribution):** A thin, binary-safe downloader and local cache (`bh_fetch()`) that eliminates FTP and Windows corruption bugs, resolves files through a configurable cache directory (`bh_cache_dir()`) and vendor-neutral ordered source chain (`bh_sources()`), and returns raw `.dbc` file paths with provenance metadata or untouched tibbles.
+- **Layer 2 (Harmonization):** English-first, tidyverse-friendly loaders (`bh_mortality()`, `bh_births()`, `bh_hospitalizations()`, `bh_facilities()`, `bh_outpatient()`) that auto-fetch via Layer 1 by default (with explicit fail-fast offline support) and harmonize columns using declarative, era-aware schema tables.
+- **Public Mirror (HEA-0002):** Publish an immutable Tier 1 raw `.dbc` archive with SHA-256 manifests alongside optional, versioned Tier 2 harmonized Parquet views, using an egress-safe hosting setup so maintainer costs stay predictable.
 
 Approve or adjust these decisions before implementation starts:
 
@@ -100,9 +100,9 @@ The package covers the five core SUS microdata systems plus IBGE geographic refe
 
 ### Phased Delivery
 
-- **Phase 1 (Layer 1 + Annual Systems):** Pluggable backend (`ftp` + `gcs` interface), XDG cache, `bh_fetch()`, declarative schema engine, `bh_mortality()` (SIM), `bh_births()` (SINASC), `bh_dictionary()`, `bh_states()`, `bh_municipalities()`.
+- **Phase 1 (Layer 1 + Annual Systems):** Pluggable backend (`mirror` + `ftp` + local/HTTPS sources), XDG cache, `bh_fetch()`, declarative schema engine, `bh_mortality()` (SIM), `bh_births()` (SINASC), `bh_dictionary()`, `bh_states()`, `bh_municipalities()`.
 - **Phase 2 (Monthly Hospital & Facility Systems):** `bh_hospitalizations()` (SIH), `bh_facilities()` (CNES), multi-month download progress with `cli`.
-- **Phase 3 (Outpatient & GCS Mirror Wiring):** `bh_outpatient()` (SIA) and wiring the `gcs` backend to the HEA-0002 mirror once its bucket layout and file format are finalized.
+- **Phase 3 (Outpatient & Public Mirror Wiring):** `bh_outpatient()` (SIA) and wiring the `"mirror"` backend to the HEA-0002 mirror once its bucket layout and file format are finalized.
 
 ---
 
@@ -140,52 +140,62 @@ Two clean options avoid stuttering the full package name `brazilhealth`:
 ```r
 bh_fetch(system = c("sim", "sinasc", "sih", "cnes", "sia"),
          years, months = NULL, states = "all", dataset = NULL,
-         source = bh_source(), cache = c("use", "refresh", "local", "none"),
+         sources = bh_sources(), cache = c("use", "refresh", "local", "none"),
          read = FALSE)
 ```
 
-- Always downloads in binary mode via `curl` with retries, `.dbc`/`.DBC` case fallback, and atomic `.tmp` rename.
-- Returns a tibble of local cached file paths and provenance metadata (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) when `read = FALSE` (default), or the raw, untouched tibble from `read.dbc::read.dbc()` when `read = TRUE`.
+- Always fetches Tier 1 raw `.dbc` files in binary mode via `curl` with retries, `.dbc`/`.DBC` case fallback, and atomic `.tmp` rename. Layer 1 never reads Tier 2 harmonized Parquet.
+- Returns a **provenance tibble** (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) when `read = FALSE` (default), or the raw, untouched tibble from `read.dbc::read.dbc()` when `read = TRUE`. Because `bh_fetch()` returns provenance as a standard tibble, researchers can save it directly for their Methods section without relying on custom tibble attributes that `dplyr` verbs silently strip.
+- **National SIM sub-datasets (`fetal`, `infant`, `maternal`, `external`):** DATASUS publishes these as national files (`DOFET`, `DOINF`, `DOMAT`, `DOEXT`) rather than per-state files. `bh_fetch()` downloads the national file once (`state = "BR"` in the provenance tibble) and warns if a caller explicitly passes a subset of `states`.
 
 #### Layer 2: Harmonized Domain Loaders
 
 All loaders use English `type` names mapped to the underlying DATASUS file prefixes in `bh_systems()`.
 
-**Should Layer 2 fail fast or auto-fetch?** Auto-fetch via Layer 1 by default (`cache = "use"`), and support explicit fail-fast via `cache = "local"` (or `options(brazilhealth.offline = TRUE)`).
+**Fetch behavior and offline precedence:** Layer 2 auto-fetches via Layer 1 by default (`cache = "use"`), matching standard R data packages (`tidycensus`, `eurostat`, `geobr`, `healthbR`). Reproducible scripts on air-gapped clusters or CI pipelines can enforce zero network access via `cache = "local"` or `options(brazilhealth.offline = TRUE)`:
 
-- **Why auto-fetch by default:** Standard R data packages (`tidycensus`, `eurostat`, `geobr`, `healthbR`) fetch on first call and reuse the local cache afterward. Requiring a mandatory two-step `bh_fetch()` + `bh_mortality()` dance adds friction to exploratory analysis and tutorials.
-- **Why support fail-fast:** Reproducible scripts on air-gapped clusters, CI pipelines, and metered networks need a guarantee that no hidden download will fire. Under `cache = "local"`, missing files raise an actionable error printing the exact `bh_fetch()` call needed to populate the cache.
-- **Large-batch guard:** When a Layer 2 call resolves to a large number of uncached monthly files (such as multi-year SIH or SIA across all 27 states), emit a clear `cli` progress notice (and optional interactive confirmation) before downloading.
+| `cache` argument | Default (`offline = FALSE`) | When `options(brazilhealth.offline = TRUE)` |
+| :--- | :--- | :--- |
+| `"use"` | Read cache or local source; else download and cache | Downgraded to `"local"` (fail fast with exact `bh_fetch()` command) |
+| `"local"` | Read cache or local source; fail fast if missing | Same (fail fast if missing) |
+| `"refresh"` | Re-download from remote source and overwrite cache | **Error immediately** (explicit network refresh conflicts with offline mode) |
+| `"none"` | Download to temp file without caching | **Error immediately** (explicit network fetch conflicts with offline mode) |
+
+When a Layer 2 call resolves to a large number of uncached monthly files (such as multi-year SIH or SIA across all 27 states), emit a clear `cli` progress notice (and optional interactive confirmation) before downloading.
+
+**`states` handling and the `state` column:** Raw DATASUS `.dbc` files do not contain a 2-letter UF abbreviation column (only 6-digit IBGE municipality codes). Every Layer 2 loader injects a normalized 2-letter `state` column (e.g., `"PR"`, `"SC"`) so multi-state `dplyr::count(state, ...)` workflows work directly:
+- For **state-partitioned files** (`DO`, `DN`, SIH, CNES, SIA), `state` comes from the file's partition state.
+- For **national SIM files** (`fetal`, `infant`, `maternal`, `external`), `bh_mortality()` fetches the national file via Layer 1, derives `state` from the 2-digit IBGE UF prefix of the residence municipality code (`CODMUNRES`, matching DATASUS `DORES` partitioning), and filters rows to `states` when `states != "all"`.
 
 ```r
 bh_mortality(years, states = "all",
              type = c("general", "fetal", "infant", "maternal", "external"),
              lang = c("en", "pt"), label = FALSE, cols = NULL,
-             source = bh_source(), cache = c("use", "refresh", "local", "none"))
+             sources = bh_sources(), cache = c("use", "refresh", "local", "none"))
 
 bh_births(years, states = "all",
           lang = c("en", "pt"), label = FALSE, cols = NULL,
-          source = bh_source(), cache = c("use", "refresh", "local", "none"))
+          sources = bh_sources(), cache = c("use", "refresh", "local", "none"))
 
 bh_hospitalizations(years, months = 1:12, states = "all",
                     type = c("admissions", "services", "rejected"),
                     lang = c("en", "pt"), label = FALSE, cols = NULL,
-                    source = bh_source(), cache = c("use", "refresh", "local", "none"))
+                    sources = bh_sources(), cache = c("use", "refresh", "local", "none"))
 
 bh_facilities(years, months = 1:12, states = "all",
               type = c("establishments", "beds", "equipment", "practitioners", "services"),
               lang = c("en", "pt"), label = FALSE, cols = NULL,
-              source = bh_source(), cache = c("use", "refresh", "local", "none"))
+              sources = bh_sources(), cache = c("use", "refresh", "local", "none"))
 
 bh_outpatient(years, months = 1:12, states = "all",
               type = c("production", "individual", "chemotherapy", "radiotherapy", "medications"),
               lang = c("en", "pt"), label = FALSE, cols = NULL,
-              source = bh_source(), cache = c("use", "refresh", "local", "none"))
+              sources = bh_sources(), cache = c("use", "refresh", "local", "none"))
 
 bh_load(system = c("sim", "sinasc", "sih", "cnes", "sia"),
         years, months = NULL, states = "all", dataset = NULL,
         lang = c("en", "pt"), label = FALSE, cols = NULL,
-        source = bh_source(), cache = c("use", "refresh", "local", "none"))
+        sources = bh_sources(), cache = c("use", "refresh", "local", "none"))
 ```
 
 #### Discovery, Codebooks, and Reference Tables
@@ -198,19 +208,17 @@ bh_dictionary(system = c("sim", "sinasc", "sih", "cnes", "sia"),
               dataset = NULL, lang = c("en", "pt"))  # Searchable variable, alias, era, and value codebook
 bh_states(lang = c("en", "pt"))                # Bundled static table: 27 Brazilian states (UF code, abbr, name, region)
 bh_municipalities(lang = c("en", "pt"))        # Bundled static table: IBGE 6- and 7-digit municipality lookup
-bh_provenance(df)                              # Inspect source files, SHA-256 hashes, and schema version attached to a tibble
 ```
 
-#### Cache, Personal Mirror, and Source Configuration
+#### Cache and Source Configuration
 
 ```r
-bh_cache_dir(path = NULL)                      # Get/set disposable local cache directory
+bh_cache_dir(path = NULL)                      # Get/set writable cache directory (local or synced folder)
 bh_cache_clear(system = NULL)                  # Delete cached files (all or for one system)
-bh_mirror(path = NULL, write_through = FALSE)  # Get/set optional personal/lab mirror (local/synced folder or HTTPS URL)
-bh_source(source = NULL)                       # Get/set default remote backend: "auto", "gcs", or "ftp"
+bh_sources(sources = NULL)                     # Get/set ordered lookup sources (default: c("mirror", "ftp"))
 ```
 
-The `cache` argument accepts four explicit modes: `"use"` (default: read from local cache or personal mirror if present, else download and save), `"local"` (fail fast if not already available locally or in the personal mirror), `"refresh"` (re-download from upstream and overwrite cached copies), or `"none"` (download to a temporary file without caching).
+Keeping configuration to two primitives—`bh_cache_dir()` (one writable cache) and `bh_sources()` (an ordered, vendor-neutral list of fallback sources)—avoids dual-write duplication and cloud vendor lock-in. Any entry in `bh_sources()` may be `"mirror"` (the HEA-0002 public HTTPS mirror, regardless of whether it runs on GCS, Cloudflare R2, or a CDN), `"ftp"` (official DATASUS FTP), a read-only local/NFS directory path, or a custom static `https://` base URL.
 
 ---
 
@@ -231,7 +239,7 @@ Each system ships an internal schema table (also exposed directly via `bh_dictio
 ### 2. Lossless Parsing and Loud Diagnostics
 
 - **No silent data loss:** `cols = NULL` (default) loads every column from the `.dbc` file, translating documented columns when `lang = "en"` and preserving unmapped columns under their original names. Passing a character vector subsets columns after reading to reduce memory use on large tables.
-- **Preserve raw codes alongside decoded values:** Composite fields such as SIM's 3-digit `IDADE` (`445` = 45 years, `306` = 6 months, `502` = 102 years) produce a numeric `age_years` column *next to* the raw `age_code`, never overwriting the original value.
+- **Preserve raw codes alongside decoded values:** Composite fields such as SIM's 3-digit `IDADE` (`445` = 45 years, `306` = 6 months, `502` = 102 years) produce a numeric `age_years` column *next to* the raw `age_code`, never overwriting the original value. Likewise, Layer 2 adds a normalized 2-letter `state` column alongside the raw 6-digit IBGE municipality codes.
 - **Visible parse warnings:** CP1252/Latin-1 strings are normalized to UTF-8 and `ddmmyyyy`/`yyyymmdd` dates are parsed to `Date`. Any unparseable values become `NA` with a concise `cli` warning reporting the exact row count and affected file.
 - **Bilingual defaults:** `lang = "en"` maps documented columns to English `snake_case`; `lang = "pt"` keeps original DATASUS names; `label = FALSE` keeps compact codes by default while `label = TRUE` substitutes human-readable labels.
 
@@ -249,32 +257,34 @@ Each system ships an internal schema table (also exposed directly via `bh_dictio
 
 ### Lookup Chain and Personal Mirror Support
 
-Model every fetch as an ordered lookup chain so users can plug in a durable **personal or lab mirror** without changing analysis code:
+Model every fetch as a cache check followed by an ordered, vendor-neutral `sources` chain. Layer 1 (`bh_fetch()`) always resolves **Tier 1 immutable raw `.dbc` files**; optional **Tier 2 harmonized Parquet** files are read exclusively by Layer 2 via `arrow` so harmonized data never leaks into Layer 1 raw output:
 
 ```mermaid
 flowchart LR
-    U["User call"] --> L1["Layer 1: bh_fetch()<br/>Lookup Chain"]
-    L1 --> C{"1. Local cache?<br/>bh_cache_dir()"}
-    C -- Yes --> R["Reader<br/>read.dbc (.dbc) or arrow (.parquet)"]
-    C -- No --> PM{"2. Personal mirror?<br/>bh_mirror()"}
-    PM -- Hit --> R
-    PM -- Miss / Unset --> B{"3. Remote backend<br/>source = 'auto'"}
-    B -- "Primary (when available)" --> GCS["Public Mirror (HEA-0002)<br/>Tier 1 Raw .dbc + Tier 2 Parquet"]
-    B -- "Fallback / Default today" --> FTP["DATASUS FTP<br/>curl binary mode + .dbc/.DBC retry"]
-    GCS --> A["Atomic write to local cache<br/>(+ optional write-through to personal mirror)"]
-    FTP --> A
-    A --> R
-    R -- "Layer 1 (read = TRUE)" --> RAW["Raw tibble"]
-    R -- "Layer 2 (bh_mortality, etc.)" --> N["Declarative schema normalizer<br/>UTF-8, types, aliases, lang, labels"]
+    U1["Layer 1: bh_fetch()"] --> C{"1. Writable cache?<br/>bh_cache_dir()"}
+    C -- Hit --> R1["read.dbc (.dbc)"]
+    C -- Miss --> S["2. Ordered bh_sources()<br/>default: c('mirror', 'ftp')"]
+    S -- "Local/NFS dir" --> R1
+    S -- "Public Mirror (Tier 1 .dbc)<br/>or custom HTTPS" --> A["Atomic write to cache<br/>+ SHA-256 check"]
+    S -- "DATASUS FTP" --> A
+    A --> R1
+    R1 -- "read = FALSE" --> PROV["Provenance tibble<br/>(paths, URLs, SHA-256)"]
+    R1 -- "read = TRUE" --> RAW["Raw tibble"]
+
+    U2["Layer 2: bh_mortality(), etc."] -- "Default (.dbc)" --> U1
+    RAW --> N["Declarative schema normalizer<br/>UTF-8, types, aliases, state, lang, labels"]
     N --> T["Harmonized tibble"]
+    U2 -. "Optional fast path<br/>(Public Mirror Tier 2 Parquet + arrow)" .-> P["arrow column projection"]
+    P -.-> T
 ```
 
-**How `bh_mirror()` works as a durable Level 1 cache:**
+**How personal and lab mirrors work without extra API surface:**
 
-- **What it accepts:** Any local or cloud-synced directory path (Dropbox, Google Drive, iCloud, external SSD, or lab NFS share) or any static HTTPS base URL (a researcher's private GCS/R2 bucket or university server) using the same `<system>/<dataset>/<year>/<file>.dbc` layout as the local cache.
-- **Read-through by default:** On a cache miss, `bh_fetch()` checks `bh_mirror()` before touching the public mirror or DATASUS FTP.
-- **Optional write-through (`write_through = TRUE`):** When pointed at a writable directory (such as `~/Dropbox/brazilhealth-mirror`), any file downloaded from the public mirror or FTP is atomically copied into the personal mirror as well. Researchers keep their exact study files when switching machines and can share one archive across a lab without re-downloading.
-- **Configuration:** Set per session with `bh_mirror("~/Dropbox/brazilhealth-mirror", write_through = TRUE)` or persistently via `BRAZILHEALTH_MIRROR` in `.Renviron`.
+- **Personal writable archive (single copy, no dual writes):** Point `bh_cache_dir("~/Dropbox/brazilhealth-cache")` (or `BRAZILHEALTH_CACHE_DIR` in `.Renviron`) directly at a Dropbox, Google Drive, iCloud, or external SSD folder. Every downloaded `.dbc` file lands once in that synced folder and stays available across machines.
+- **Read-only lab or university mirror:** Prepend a shared directory or private static HTTPS URL to `bh_sources()`:
+  - Shared NFS/lab folder: `bh_sources(c("/mnt/lab/datasus", "mirror", "ftp"))` — read directly in place without copying files into `bh_cache_dir()`.
+  - Private HTTPS bucket (R2, GCS, or university server): `bh_sources(c("https://data.mylab.edu/brazilhealth", "ftp"))` — or persist via `BRAZILHEALTH_SOURCES` in `.Renviron`.
+- Both use the exact same `<system>/<dataset>/<year>/<file>.dbc` folder layout as the local cache.
 
 ### Designing and Costing the Public Mirror on GCS (HEA-0002)
 
@@ -328,7 +338,7 @@ Each backend implements two internal S3 methods:
 1. `backend_resolve(backend, spec)` builds the remote URL or object path for a single `(system, dataset, year, month, state)` unit.
 2. `backend_fetch(backend, remote, dest)` downloads via `curl` in binary mode to `paste0(dest, ".tmp")` with timeout and exponential backoff, verifies non-zero size (and SHA-256 when a manifest is available), and atomically renames to `dest`. Failed downloads never leave corrupt files in the cache.
 
-Remote discovery and listing details for the GCS backend are deferred until HEA-0002's bucket layout is finalized. The public mirror endpoint is configurable via `options(brazilhealth.gcs_url = ...)` or `BRAZILHEALTH_GCS_URL`, using zero-auth public HTTPS via `curl`.
+Remote discovery and listing details for the `"mirror"` backend are deferred until HEA-0002's bucket layout is finalized. The default public mirror endpoint is configurable via `options(brazilhealth.mirror_url = ...)` or `BRAZILHEALTH_MIRROR_URL`, using zero-auth public HTTPS via `curl` regardless of whether it is hosted on GCS, Cloudflare R2, or a CDN.
 
 ### Local Cache Policy
 
@@ -367,7 +377,7 @@ Peer-reviewed researchers will only cite a third-party mirror if they can **audi
 2. **Open-source sync and harmonization pipelines:** Host the FTP sync script and any Tier 2 Parquet build code in a public Git repository with visible CI/job logs so every transformation is auditable.
 3. **Public changelog of silent upstream updates:** Because DATASUS overwrites provisional files in place when consolidating a year, diffing `manifest.json` on each weekly sync automatically publishes a dated changelog (old SHA-256 -> new SHA-256) while GCS Object Versioning retains the prior copy. This gives researchers *better* reproducibility than the official FTP itself.
 4. **Citeable releases (Zenodo DOI):** Mint Zenodo DOIs for major package and schema releases so papers can cite an exact package version, schema version, and mirror snapshot date.
-5. **Built-in package provenance:** Verify downloaded mirror files against `manifest.json` SHA-256 hashes automatically, attach provenance metadata (`source_url`, `sha256`, `fetched_at`, `schema_version`) to returned tibbles, and expose `bh_provenance(df)` for Methods sections.
+5. **Built-in package provenance:** Verify downloaded mirror files against `manifest.json` SHA-256 hashes automatically, and return full provenance (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) directly as a standard tibble from `bh_fetch(..., read = FALSE)` so researchers can save it alongside their scripts for Methods sections without risking attribute loss in `dplyr` pipelines.
 6. **Governance document (`TRUST.md`):** Publish a concise one-page policy stating who maintains the mirror, what is never altered, how takedowns and upstream corrections are handled, and a live badge showing the last successful sync.
 
 ---
@@ -388,11 +398,12 @@ Keep `Imports` lean so binary builds on r-universe stay fast across Linux, macOS
 - **Contract tests for edge cases:**
   - Binary-safe download and `.dbc` vs. `.DBC` uppercase fallback on FTP
   - Atomic cache cleanup on interrupted or failed downloads
-  - Personal mirror read-through and write-through (`bh_mirror()`), plus fail-fast offline mode (`cache = "local"`)
+  - Ordered `bh_sources()` resolution (local read-only dir, custom HTTPS URL, `"mirror"`, `"ftp"`), including URL vs. local path normalization from `BRAZILHEALTH_SOURCES`
+  - Fail-fast offline mode (`cache = "local"` and `options(brazilhealth.offline = TRUE)` precedence over `cache = "refresh"` and `cache = "none"`)
   - SHA-256 manifest verification when fetching from the public mirror
+  - National SIM `states` filtering and synthetic `state` column injection in Layer 2
   - Multi-year schema drift and column alias binding (e.g., SIM pre-1996 + post-1996)
   - CP1252 to UTF-8 conversion and lossless `IDADE` decoding
-  - `source = "auto"` fallback from public mirror to FTP
 - **Opt-in live smoke tests:** Gated behind `BRAZILHEALTH_LIVE_TESTS=true` in a scheduled GitHub Actions workflow to detect upstream DATASUS FTP layout changes early.
 
 ### License Cleanup
@@ -403,7 +414,7 @@ Keep `Imports` lean so binary builds on r-universe stay fast across Linux, macOS
 
 ## 10. Implementation Roadmap
 
-1. **Milestone 1 — Layer 1 Engine, Personal Mirror & SIM (v0.2.0):** Package rename, pluggable `ftp` + `gcs` backend, XDG cache, `bh_mirror()`, `bh_fetch()`, `cache = "local"` fail-fast mode, declarative schema engine, `bh_mortality()`, `bh_dictionary()`, `bh_provenance()`, `bh_states()`, `bh_municipalities()`, offline test suite, and r-universe publication.
+1. **Milestone 1 — Layer 1 Engine, Source Chain & SIM (v0.2.0):** Package rename, pluggable `mirror` + `ftp` + local/HTTPS source chain (`bh_sources()`), XDG cache (`bh_cache_dir()`), `bh_fetch()` provenance tibble, fail-fast offline mode (`cache = "local"` and `options(brazilhealth.offline = TRUE)`), declarative schema engine, `bh_mortality()`, `bh_dictionary()`, `bh_states()`, `bh_municipalities()`, offline test suite, and r-universe publication.
 2. **Milestone 2 — SINASC & SIH (v0.3.0):** Add `bh_births()` and `bh_hospitalizations()` with multi-month download progress and memory-safe column selection.
 3. **Milestone 3 — CNES & SIA (v0.4.0):** Add `bh_facilities()` and `bh_outpatient()`, including large-file handling guidance for SIA.
 4. **Milestone 4 — HEA-0002 Public Mirror & Vignettes (v1.0.0):** Enable public mirror backend with SHA-256 manifest verification (Tier 1 raw `.dbc`, plus optional Tier 2 harmonized Parquet via `arrow`), publish `TRUST.md` and Zenodo DOI, and ship English-first researcher vignettes.
