@@ -14,10 +14,9 @@ sus_mortality <- function(
   type = c("general", "fetal", "infant", "maternal", "external"),
   lang = c("en", "pt"),
   label = FALSE,
-  cols = "core",
+  cols = NULL,
   source = sus_source(),
-  cache = TRUE,
-  refresh = FALSE
+  cache = c("use", "refresh", "none")
 ) {
   type <- match.arg(type)
   sus_load(
@@ -29,8 +28,7 @@ sus_mortality <- function(
     label = label,
     cols = cols,
     source = source,
-    cache = cache,
-    refresh = refresh
+    cache = cache
   )
 }
 
@@ -39,10 +37,9 @@ sus_births <- function(
   states = "all",
   lang = c("en", "pt"),
   label = FALSE,
-  cols = "core",
+  cols = NULL,
   source = sus_source(),
-  cache = TRUE,
-  refresh = FALSE
+  cache = c("use", "refresh", "none")
 ) {
   sus_load(
     system = "sinasc",
@@ -53,8 +50,7 @@ sus_births <- function(
     label = label,
     cols = cols,
     source = source,
-    cache = cache,
-    refresh = refresh
+    cache = cache
   )
 }
 
@@ -62,13 +58,12 @@ sus_hospitalizations <- function(
   years,
   months = 1:12,
   states = "all",
-  type = c("rd", "sp", "er"),
+  type = c("admissions", "services", "rejected"),
   lang = c("en", "pt"),
   label = FALSE,
-  cols = "core",
+  cols = NULL,
   source = sus_source(),
-  cache = TRUE,
-  refresh = FALSE
+  cache = c("use", "refresh", "none")
 ) {
   type <- match.arg(type)
   sus_load(
@@ -81,8 +76,7 @@ sus_hospitalizations <- function(
     label = label,
     cols = cols,
     source = source,
-    cache = cache,
-    refresh = refresh
+    cache = cache
   )
 }
 
@@ -90,13 +84,12 @@ sus_facilities <- function(
   years,
   months = 1:12,
   states = "all",
-  type = c("st", "lt", "eq", "pf", "sr"),
+  type = c("establishments", "beds", "equipment", "practitioners", "services"),
   lang = c("en", "pt"),
   label = FALSE,
-  cols = "core",
+  cols = NULL,
   source = sus_source(),
-  cache = TRUE,
-  refresh = FALSE
+  cache = c("use", "refresh", "none")
 ) {
   type <- match.arg(type)
   sus_load(
@@ -109,8 +102,7 @@ sus_facilities <- function(
     label = label,
     cols = cols,
     source = source,
-    cache = cache,
-    refresh = refresh
+    cache = cache
   )
 }
 
@@ -118,13 +110,12 @@ sus_outpatient <- function(
   years,
   months = 1:12,
   states = "all",
-  type = c("pa", "bi", "aq", "ar", "am"),
+  type = c("production", "individual", "chemotherapy", "radiotherapy", "medications"),
   lang = c("en", "pt"),
   label = FALSE,
-  cols = "core",
+  cols = NULL,
   source = sus_source(),
-  cache = TRUE,
-  refresh = FALSE
+  cache = c("use", "refresh", "none")
 ) {
   type <- match.arg(type)
   sus_load(
@@ -137,8 +128,7 @@ sus_outpatient <- function(
     label = label,
     cols = cols,
     source = source,
-    cache = cache,
-    refresh = refresh
+    cache = cache
   )
 }
 
@@ -150,13 +140,13 @@ sus_load <- function(
   dataset = NULL,
   lang = c("en", "pt"),
   label = FALSE,
-  cols = "core",
+  cols = NULL,
   source = sus_source(),
-  cache = TRUE,
-  refresh = FALSE
+  cache = c("use", "refresh", "none")
 ) {
   system <- match.arg(system)
   lang <- match.arg(lang)
+  cache <- match.arg(cache)
   stop("Design mockup only; not implemented yet.", call. = FALSE)
 }
 
@@ -174,6 +164,7 @@ sus_dictionary <- function(
   stop("Design mockup only; not implemented yet.", call. = FALSE)
 }
 
+# Bundled static IBGE reference tables (work offline; updated on package release).
 sus_states <- function(lang = c("en", "pt")) {
   lang <- match.arg(lang)
   stop("Design mockup only; not implemented yet.", call. = FALSE)
@@ -186,17 +177,22 @@ sus_municipalities <- function(lang = c("en", "pt")) {
 
 sus_cache_dir <- function(path = NULL) {
   if (is.null(path)) {
-    return(getOption("susdata.cache_dir", tools::R_user_dir("susdata", "cache")))
+    opt <- getOption("susdata.cache_dir")
+    if (!is.null(opt) && nzchar(opt)) {
+      return(opt)
+    }
+    env <- Sys.getenv("SUSDATA_CACHE_DIR", unset = "")
+    if (nzchar(env)) {
+      return(path.expand(env))
+    }
+    return(tools::R_user_dir("susdata", "cache"))
   }
-  options(susdata.cache_dir = path.expand(path))
-  invisible(path)
+  expanded <- path.expand(path)
+  options(susdata.cache_dir = expanded)
+  invisible(expanded)
 }
 
-sus_cache_status <- function() {
-  stop("Design mockup only; not implemented yet.", call. = FALSE)
-}
-
-sus_cache_clear <- function(system = NULL, older_than = NULL) {
+sus_cache_clear <- function(system = NULL) {
   stop("Design mockup only; not implemented yet.", call. = FALSE)
 }
 
@@ -243,15 +239,21 @@ if (FALSE) {
   )
 
   # --- Workflow C: Preserve original Portuguese column names ---
+  # Loads all columns by default (cols = NULL).
   births_pt <- sus_births(
     years = 2022,
     states = "RJ",
-    lang = "pt",
-    cols = "all"
+    lang = "pt"
   )
 
-  # --- Workflow D: Explicit GCS mirror (HEA-0002) and custom cache ---
+  # --- Workflow D: Explicit GCS mirror (HEA-0002), custom cache, and refresh ---
   sus_cache_dir("~/data/sus-cache")
   sus_source("gcs")
-  beds <- sus_facilities(years = 2024, months = 12, states = "all", type = "lt")
+  beds <- sus_facilities(
+    years = 2024,
+    months = 12,
+    states = "all",
+    type = "beds",
+    cache = "refresh"
+  )
 }
