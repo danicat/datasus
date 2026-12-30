@@ -9,9 +9,10 @@
 # 1. Layer 1: Distribution and Raw Access
 # =============================================================================
 
-# Binary-safe downloader and local cache wrapper over DATASUS FTP / GCS mirror.
-# Returns cached file paths and metadata by default (read = FALSE), or the
-# untouched raw tibble from read.dbc::read.dbc() when read = TRUE.
+# Binary-safe downloader and local cache wrapper over personal mirror /
+# public mirror / DATASUS FTP. Returns cached file paths and provenance
+# metadata by default (read = FALSE), or the untouched raw tibble from
+# read.dbc::read.dbc() when read = TRUE.
 bh_fetch <- function(
   system = c("sim", "sinasc", "sih", "cnes", "sia"),
   years,
@@ -19,7 +20,7 @@ bh_fetch <- function(
   states = "all",
   dataset = NULL,
   source = bh_source(),
-  cache = c("use", "refresh", "none"),
+  cache = c("use", "refresh", "local", "none"),
   read = FALSE
 ) {
   system <- match.arg(system)
@@ -39,7 +40,7 @@ bh_mortality <- function(
   label = FALSE,
   cols = NULL,
   source = bh_source(),
-  cache = c("use", "refresh", "none")
+  cache = c("use", "refresh", "local", "none")
 ) {
   type <- match.arg(type)
   bh_load(
@@ -62,7 +63,7 @@ bh_births <- function(
   label = FALSE,
   cols = NULL,
   source = bh_source(),
-  cache = c("use", "refresh", "none")
+  cache = c("use", "refresh", "local", "none")
 ) {
   bh_load(
     system = "sinasc",
@@ -86,7 +87,7 @@ bh_hospitalizations <- function(
   label = FALSE,
   cols = NULL,
   source = bh_source(),
-  cache = c("use", "refresh", "none")
+  cache = c("use", "refresh", "local", "none")
 ) {
   type <- match.arg(type)
   bh_load(
@@ -112,7 +113,7 @@ bh_facilities <- function(
   label = FALSE,
   cols = NULL,
   source = bh_source(),
-  cache = c("use", "refresh", "none")
+  cache = c("use", "refresh", "local", "none")
 ) {
   type <- match.arg(type)
   bh_load(
@@ -138,7 +139,7 @@ bh_outpatient <- function(
   label = FALSE,
   cols = NULL,
   source = bh_source(),
-  cache = c("use", "refresh", "none")
+  cache = c("use", "refresh", "local", "none")
 ) {
   type <- match.arg(type)
   bh_load(
@@ -165,7 +166,7 @@ bh_load <- function(
   label = FALSE,
   cols = NULL,
   source = bh_source(),
-  cache = c("use", "refresh", "none")
+  cache = c("use", "refresh", "local", "none")
 ) {
   system <- match.arg(system)
   lang <- match.arg(lang)
@@ -202,6 +203,12 @@ bh_municipalities <- function(lang = c("en", "pt")) {
   stop("Design mockup only; not implemented yet.", call. = FALSE)
 }
 
+# Inspect provenance metadata (source URLs, SHA-256 hashes, schema version)
+# attached to a tibble returned by a Layer 1 or Layer 2 loader.
+bh_provenance <- function(df) {
+  stop("Design mockup only; not implemented yet.", call. = FALSE)
+}
+
 bh_cache_dir <- function(path = NULL) {
   if (is.null(path)) {
     opt <- getOption("brazilhealth.cache_dir")
@@ -221,6 +228,38 @@ bh_cache_dir <- function(path = NULL) {
 
 bh_cache_clear <- function(system = NULL) {
   stop("Design mockup only; not implemented yet.", call. = FALSE)
+}
+
+# Get or set an optional personal/lab mirror checked before remote backends.
+# Accepts a local/synced directory path (Dropbox, Google Drive, NFS) or a
+# static HTTPS base URL. Set write_through = TRUE on a writable directory to
+# save newly downloaded files into the personal mirror automatically.
+bh_mirror <- function(path = NULL, write_through = FALSE) {
+  if (is.null(path)) {
+    opt <- getOption("brazilhealth.mirror")
+    if (!is.null(opt)) {
+      return(opt)
+    }
+    env <- Sys.getenv("BRAZILHEALTH_MIRROR", unset = "")
+    if (nzchar(env)) {
+      return(list(path = path.expand(env), write_through = FALSE))
+    }
+    return(NULL)
+  }
+  if (isFALSE(path) || identical(path, "")) {
+    options(brazilhealth.mirror = NULL)
+    return(invisible(NULL))
+  }
+  is_url <- grepl("^https?://", path, ignore.case = TRUE)
+  if (is_url && isTRUE(write_through)) {
+    stop("write_through = TRUE is only supported for writable directory paths.", call. = FALSE)
+  }
+  cfg <- list(
+    path = if (is_url) sub("/+$", "", path) else path.expand(path),
+    write_through = isTRUE(write_through)
+  )
+  options(brazilhealth.mirror = cfg)
+  invisible(cfg)
 }
 
 bh_source <- function(source = NULL) {
@@ -277,7 +316,16 @@ if (FALSE) {
     lang = "pt"
   )
 
-  # --- Workflow E: Explicit GCS mirror (HEA-0002), custom cache, and refresh ---
+  # --- Workflow E: Personal mirror (durable L1 cache) + fail-fast offline ---
+  # Check a Dropbox-synced folder first and write newly fetched files back to it.
+  bh_mirror("~/Dropbox/brazilhealth-mirror", write_through = TRUE)
+  deaths_synced <- bh_mortality(years = 2022, states = "PR")
+  bh_provenance(deaths_synced)
+
+  # Fail fast in reproducible / air-gapped runs if any file is not cached locally
+  deaths_offline <- bh_mortality(years = 2022, states = "PR", cache = "local")
+
+  # --- Workflow F: Explicit public mirror (HEA-0002), custom cache, and refresh ---
   bh_cache_dir("~/data/brazilhealth-cache")
   bh_source("gcs")
   beds <- bh_facilities(

@@ -1,6 +1,6 @@
 # Design Proposal: Modern R Interface for Brazilian Public Health Data (T-0264)
 
-**Status:** Revised proposal (addressing Daniela's questions on naming, function prefixes, two-layer design, and harmonized data publication)  
+**Status:** Revised proposal (addressing follow-up questions on FTP access, Layer 2 fetch behavior, GCS mirror design and cost, legal implications, researcher trust, and personal mirrors)  
 **Target distribution:** GitHub and r-universe (`danicat.r-universe.dev`)  
 **Scope:** Ground-up redesign covering SIM (mortality), SIH (hospital admissions), SINASC (live births), CNES (health facilities), and SIA (outpatient care), built on `read.dbc (>= 1.2.0)` and ready for the planned Google Cloud Storage mirror (HEA-0002).
 
@@ -10,19 +10,20 @@
 
 **Recommendation:** Rebuild the package under an internationally recognizable, CRAN-safe name (`brazilhealth`, proposed) using an explicit **two-layer architecture**:
 
-- **Layer 1 (Distribution):** A thin, binary-safe downloader and local cache (`bh_fetch()`) that eliminates FTP and Windows corruption bugs and returns raw `.dbc` files or untouched tibbles.
-- **Layer 2 (Harmonization):** English-first, tidyverse-friendly loaders (`bh_mortality()`, `bh_births()`, `bh_hospitalizations()`, `bh_facilities()`, `bh_outpatient()`) driven by declarative, era-aware schema tables rather than ad-hoc column magic.
-- **GCS Mirror (HEA-0002):** Publish an immutable raw `.dbc` archive alongside optional, versioned harmonized Parquet views so researchers gain speed and consistency without sacrificing scientific reproducibility.
+- **Layer 1 (Distribution):** A thin, binary-safe downloader and local cache (`bh_fetch()`) that eliminates FTP and Windows corruption bugs, checks an optional **personal mirror** (`bh_mirror()`) before hitting the network, and returns raw `.dbc` files or untouched tibbles.
+- **Layer 2 (Harmonization):** English-first, tidyverse-friendly loaders (`bh_mortality()`, `bh_births()`, `bh_hospitalizations()`, `bh_facilities()`, `bh_outpatient()`) that auto-fetch via Layer 1 by default (with an explicit fail-fast `cache = "local"` mode) and harmonize columns using declarative, era-aware schema tables.
+- **Public Mirror (HEA-0002):** Publish an immutable raw `.dbc` archive with SHA-256 manifests alongside optional, versioned harmonized Parquet views, using an egress-safe hosting setup so maintainer costs stay predictable.
 
-Approve or adjust these five decisions before implementation starts:
+Approve or adjust these decisions before implementation starts:
 
 | # | Decision | Recommendation | Alternatives |
 | :--- | :--- | :--- | :--- |
 | 1 | **Package name** | `brazilhealth` (all lowercase, recognizable worldwide, free on CRAN) | `pubhealthbr`, `epidemiobr`, or `susdata` |
 | 2 | **Function prefix** | Short prefix `bh_*()` for collision-free tab-completion across all functions | Verb-first loaders (`fetch_dbc()`, `read_mortality()`) or `sus_*()` |
-| 3 | **Architecture** | Explicit Layer 1 (`bh_fetch()`) + Layer 2 domain loaders | Hide Layer 1 as internal plumbing |
-| 4 | **Default language** | `lang = "en"` with `lang = "pt"` preserving original DATASUS names; `label = FALSE` by default | `lang = "pt"` by default |
-| 5 | **License** | Harmonize all files on `GPL-3` (matching `DESCRIPTION` and `LICENSE`) or switch to `MIT` | Keep current mixed headers (`R/datasus.R` says AGPL-3; others say GPL-3) |
+| 3 | **Layer 2 fetch behavior** | Auto-fetch via Layer 1 by default (`cache = "use"`), with fail-fast `cache = "local"` | Always fail fast unless `bh_fetch()` was called first |
+| 4 | **Public mirror egress** | Apply for Google Cloud Public Datasets Program, or front GCS with Cloudflare R2/CDN ($0 egress) | Direct public GCS with strict budget caps, or Requester Pays |
+| 5 | **Default language** | `lang = "en"` with `lang = "pt"` preserving original DATASUS names; `label = FALSE` by default | `lang = "pt"` by default |
+| 6 | **License** | Harmonize all files on `GPL-3` (matching `DESCRIPTION` and `LICENSE`) or switch to `MIT` | Keep current mixed headers (`R/datasus.R` says AGPL-3; others say GPL-3) |
 
 ---
 
@@ -139,46 +140,52 @@ Two clean options avoid stuttering the full package name `brazilhealth`:
 ```r
 bh_fetch(system = c("sim", "sinasc", "sih", "cnes", "sia"),
          years, months = NULL, states = "all", dataset = NULL,
-         source = bh_source(), cache = c("use", "refresh", "none"),
+         source = bh_source(), cache = c("use", "refresh", "local", "none"),
          read = FALSE)
 ```
 
 - Always downloads in binary mode via `curl` with retries, `.dbc`/`.DBC` case fallback, and atomic `.tmp` rename.
-- Returns a tibble of local cached file paths and metadata (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`) when `read = FALSE` (default), or the raw, untouched tibble from `read.dbc::read.dbc()` when `read = TRUE`.
+- Returns a tibble of local cached file paths and provenance metadata (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) when `read = FALSE` (default), or the raw, untouched tibble from `read.dbc::read.dbc()` when `read = TRUE`.
 
 #### Layer 2: Harmonized Domain Loaders
 
 All loaders use English `type` names mapped to the underlying DATASUS file prefixes in `bh_systems()`.
 
+**Should Layer 2 fail fast or auto-fetch?** Auto-fetch via Layer 1 by default (`cache = "use"`), and support explicit fail-fast via `cache = "local"` (or `options(brazilhealth.offline = TRUE)`).
+
+- **Why auto-fetch by default:** Standard R data packages (`tidycensus`, `eurostat`, `geobr`, `healthbR`) fetch on first call and reuse the local cache afterward. Requiring a mandatory two-step `bh_fetch()` + `bh_mortality()` dance adds friction to exploratory analysis and tutorials.
+- **Why support fail-fast:** Reproducible scripts on air-gapped clusters, CI pipelines, and metered networks need a guarantee that no hidden download will fire. Under `cache = "local"`, missing files raise an actionable error printing the exact `bh_fetch()` call needed to populate the cache.
+- **Large-batch guard:** When a Layer 2 call resolves to a large number of uncached monthly files (such as multi-year SIH or SIA across all 27 states), emit a clear `cli` progress notice (and optional interactive confirmation) before downloading.
+
 ```r
 bh_mortality(years, states = "all",
              type = c("general", "fetal", "infant", "maternal", "external"),
              lang = c("en", "pt"), label = FALSE, cols = NULL,
-             source = bh_source(), cache = c("use", "refresh", "none"))
+             source = bh_source(), cache = c("use", "refresh", "local", "none"))
 
 bh_births(years, states = "all",
           lang = c("en", "pt"), label = FALSE, cols = NULL,
-          source = bh_source(), cache = c("use", "refresh", "none"))
+          source = bh_source(), cache = c("use", "refresh", "local", "none"))
 
 bh_hospitalizations(years, months = 1:12, states = "all",
                     type = c("admissions", "services", "rejected"),
                     lang = c("en", "pt"), label = FALSE, cols = NULL,
-                    source = bh_source(), cache = c("use", "refresh", "none"))
+                    source = bh_source(), cache = c("use", "refresh", "local", "none"))
 
 bh_facilities(years, months = 1:12, states = "all",
               type = c("establishments", "beds", "equipment", "practitioners", "services"),
               lang = c("en", "pt"), label = FALSE, cols = NULL,
-              source = bh_source(), cache = c("use", "refresh", "none"))
+              source = bh_source(), cache = c("use", "refresh", "local", "none"))
 
 bh_outpatient(years, months = 1:12, states = "all",
               type = c("production", "individual", "chemotherapy", "radiotherapy", "medications"),
               lang = c("en", "pt"), label = FALSE, cols = NULL,
-              source = bh_source(), cache = c("use", "refresh", "none"))
+              source = bh_source(), cache = c("use", "refresh", "local", "none"))
 
 bh_load(system = c("sim", "sinasc", "sih", "cnes", "sia"),
         years, months = NULL, states = "all", dataset = NULL,
         lang = c("en", "pt"), label = FALSE, cols = NULL,
-        source = bh_source(), cache = c("use", "refresh", "none"))
+        source = bh_source(), cache = c("use", "refresh", "local", "none"))
 ```
 
 #### Discovery, Codebooks, and Reference Tables
@@ -191,17 +198,19 @@ bh_dictionary(system = c("sim", "sinasc", "sih", "cnes", "sia"),
               dataset = NULL, lang = c("en", "pt"))  # Searchable variable, alias, era, and value codebook
 bh_states(lang = c("en", "pt"))                # Bundled static table: 27 Brazilian states (UF code, abbr, name, region)
 bh_municipalities(lang = c("en", "pt"))        # Bundled static table: IBGE 6- and 7-digit municipality lookup
+bh_provenance(df)                              # Inspect source files, SHA-256 hashes, and schema version attached to a tibble
 ```
 
-#### Cache and Source Configuration
+#### Cache, Personal Mirror, and Source Configuration
 
 ```r
-bh_cache_dir(path = NULL)                      # Get/set persistent cache directory
+bh_cache_dir(path = NULL)                      # Get/set disposable local cache directory
 bh_cache_clear(system = NULL)                  # Delete cached files (all or for one system)
-bh_source(source = NULL)                       # Get/set default backend: "auto", "gcs", or "ftp"
+bh_mirror(path = NULL, write_through = FALSE)  # Get/set optional personal/lab mirror (local/synced folder or HTTPS URL)
+bh_source(source = NULL)                       # Get/set default remote backend: "auto", "gcs", or "ftp"
 ```
 
-The `cache` argument accepts three explicit modes: `"use"` (default: read from cache if present, else download and save), `"refresh"` (re-download and overwrite any cached file), or `"none"` (download to a temporary file without caching).
+The `cache` argument accepts four explicit modes: `"use"` (default: read from local cache or personal mirror if present, else download and save), `"local"` (fail fast if not already available locally or in the personal mirror), `"refresh"` (re-download from upstream and overwrite cached copies), or `"none"` (download to a temporary file without caching).
 
 ---
 
@@ -228,21 +237,31 @@ Each system ships an internal schema table (also exposed directly via `bh_dictio
 
 ---
 
-## 7. Backend, Caching, and Scientific-Safe Harmonized Views (HEA-0002)
+## 7. Backend, Personal Mirrors, and Public Mirror Architecture (HEA-0002)
 
-DATASUS FTP (`ftp://ftp.datasus.gov.br`) is unreliable for researchers outside Brazil. A pluggable backend lets the package work on FTP immediately and adopt the HEA-0002 Google Cloud Storage mirror without changing user code.
+### Is the DATASUS FTP Still Blocked Outside Brazil?
 
-### Architecture
+**Short answer: Not permanently hard-blocked today, but still unreliable from abroad.**
+
+- **Verified live check:** Direct anonymous FTP listing (`ftp://ftp.datasus.gov.br/dissemin/publicos/SIM/CID10/DORES/`) and file header retrieval (`DOAC2022.dbc`, 330 KB) succeeded immediately without a VPN from a UK (`GB`) IP address.
+- **Why a mirror is still essential:** International users and CI runners still face intermittent geo-throttling, plain FTP (port 21 / passive mode) blocks on university, corporate, and cloud firewalls, and server timeouts under load. That is why active tools in this ecosystem (`healthbR` on Cloudflare R2, `PySUS` S3/DuckLake, `Base dos Dados` on GCS/BigQuery) route around the FTP by default.
+- **Implication for HEA-0002:** Run the scheduled FTP-to-cloud sync job from a Brazilian cloud region (`southamerica-east1` in São Paulo) so upstream sync never suffers from international throttling or cross-ocean latency.
+
+### Lookup Chain and Personal Mirror Support
+
+Model every fetch as an ordered lookup chain so users can plug in a durable **personal or lab mirror** without changing analysis code:
 
 ```mermaid
 flowchart LR
-    U["User call"] --> L1["Layer 1: bh_fetch()<br/>Planner + Local Cache"]
-    L1 --> C{"Cache hit?<br/>R_user_dir()"}
+    U["User call"] --> L1["Layer 1: bh_fetch()<br/>Lookup Chain"]
+    L1 --> C{"1. Local cache?<br/>bh_cache_dir()"}
     C -- Yes --> R["Reader<br/>read.dbc (.dbc) or arrow (.parquet)"]
-    C -- No --> B{"Backend<br/>source = 'auto'"}
-    B -- "1. Primary (when available)" --> GCS["GCS Mirror (HEA-0002)<br/>Tier 1 Raw .dbc + Tier 2 Harmonized Parquet"]
-    B -- "2. Fallback / Default today" --> FTP["DATASUS FTP<br/>curl binary mode + .dbc/.DBC retry"]
-    GCS --> A["Atomic write to cache<br/>(.tmp -> rename)"]
+    C -- No --> PM{"2. Personal mirror?<br/>bh_mirror()"}
+    PM -- Hit --> R
+    PM -- Miss / Unset --> B{"3. Remote backend<br/>source = 'auto'"}
+    B -- "Primary (when available)" --> GCS["Public Mirror (HEA-0002)<br/>Tier 1 Raw .dbc + Tier 2 Parquet"]
+    B -- "Fallback / Default today" --> FTP["DATASUS FTP<br/>curl binary mode + .dbc/.DBC retry"]
+    GCS --> A["Atomic write to local cache<br/>(+ optional write-through to personal mirror)"]
     FTP --> A
     A --> R
     R -- "Layer 1 (read = TRUE)" --> RAW["Raw tibble"]
@@ -250,9 +269,42 @@ flowchart LR
     N --> T["Harmonized tibble"]
 ```
 
+**How `bh_mirror()` works as a durable Level 1 cache:**
+
+- **What it accepts:** Any local or cloud-synced directory path (Dropbox, Google Drive, iCloud, external SSD, or lab NFS share) or any static HTTPS base URL (a researcher's private GCS/R2 bucket or university server) using the same `<system>/<dataset>/<year>/<file>.dbc` layout as the local cache.
+- **Read-through by default:** On a cache miss, `bh_fetch()` checks `bh_mirror()` before touching the public mirror or DATASUS FTP.
+- **Optional write-through (`write_through = TRUE`):** When pointed at a writable directory (such as `~/Dropbox/brazilhealth-mirror`), any file downloaded from the public mirror or FTP is atomically copied into the personal mirror as well. Researchers keep their exact study files when switching machines and can share one archive across a lab without re-downloading.
+- **Configuration:** Set per session with `bh_mirror("~/Dropbox/brazilhealth-mirror", write_through = TRUE)` or persistently via `BRAZILHEALTH_MIRROR` in `.Renviron`.
+
+### Designing and Costing the Public Mirror on GCS (HEA-0002)
+
+Across the five core systems, the full compressed `.dbc` archive is approximately **410 GiB** (SIM ~6.5 GiB, SINASC ~4 GiB, CNES ~55 GiB, SIH ~87 GiB, SIA ~256 GiB). Adding Tier 2 Parquet views roughly doubles total storage to **~800 GiB–1 TiB**.
+
+#### Recommended GCS Bucket and Sync Setup
+
+- **Bucket configuration:** Standard storage class in a US regional bucket (`us-central1` at `$0.020/GiB/mo`, cheaper than `southamerica-east1` at `$0.035/GiB/mo` and faster for North American/European researchers), Uniform Bucket-Level Access, public read (`allUsers` -> `Storage Object Viewer`), and **Object Versioning enabled** so silent upstream replacements by DATASUS never erase historical versions.
+- **Sync worker:** A weekly **Cloud Run Job** in `southamerica-east1` (São Paulo) that lists the FTP, compares `Last-Modified` and `Content-Length` against `manifest.json`, downloads only new or modified `.dbc` files, validates each file with `read.dbc::read.dbc()`, computes its `SHA-256` hash, uploads to GCS, and atomically updates `manifest.json`. Incremental weekly compute stays under **$1–$2/month** (mostly within Cloud Run's free tier).
+
+#### Monthly Cost Estimate and the Egress Trap
+
+Storage is inexpensive; **public internet egress (`$0.08–$0.12/GiB` on GCS after the 100 GiB/month North America free tier) is the real cost risk**.
+
+| Scenario | Storage / mo | Compute / mo | Egress / mo (1 TiB downloaded) | Risk Profile |
+| :--- | :--- | :--- | :--- | :--- |
+| **Phase 1 only (SIM + SINASC, ~11 GiB) on GCS** | ~$0.22 | <$1 | ~$80–$120 if unguarded | Low storage, unbounded egress if popular |
+| **All 5 systems Tier 1 (~410 GiB) on GCS** | ~$8.20 | ~$1–$2 | ~$80–$120 per TiB | Viral post or CI loop (10 TiB) = $800–$1,200 bill |
+| **All 5 systems Tier 1 + Tier 2 (~1 TiB) on GCS** | ~$20.50 | ~$2–$5 | ~$80–$120 per TiB | Same egress exposure |
+| **Google Cloud Public Datasets Program** | **$0** (if approved) | ~$1–$2 | **$0** (hosted by program) | Best long-term GCP option; requires program approval |
+| **GCS sync + Cloudflare R2 public serving (~410 GiB)** | ~$6.15 (R2) | ~$1–$2 | **$0** (R2 has zero egress fees) | Best predictable indie-maintainer budget; same model used by `healthbR` |
+| **GCS with Requester Pays (~410 GiB)** | ~$8.20 | ~$1–$2 | **$0** (paid by caller) | Zero bill shock, but breaks anonymous `curl` (every researcher needs a GCP billing project) |
+
+**Recommendation for HEA-0002:**
+1. **Apply to the Google Cloud Public Datasets Program** if keeping everything natively on GCP is a priority.
+2. **Otherwise, serve public reads from Cloudflare R2 (`$0` egress, ~$6/mo for 410 GiB)** — or place a CDN/budget kill-switch in front of GCS — so an indie maintainer can never receive a surprise four-figure cloud bill. Avoid Requester Pays for the primary R package endpoint because requiring GCP billing credentials defeats frictionless access for international researchers.
+
 ### Publishing Harmonized Data Without Harming Scientific Research
 
-Publishing pre-cleaned data on the HEA-0002 GCS mirror can solve multi-year schema headaches and dramatically speed up large queries (especially SIA and SIH), **provided the mirror follows a strict two-tier model** (matching the Bronze/Silver pattern used by IPUMS and modern data lakehouses):
+Publishing pre-cleaned data on the HEA-0002 mirror solves multi-year schema headaches and dramatically speeds up large queries (especially SIA and SIH), **provided the mirror follows a strict two-tier model** (matching the Bronze/Silver pattern used by IPUMS and modern data lakehouses):
 
 1. **Tier 1 — Immutable Raw Archive (Never Replaced):** Byte-for-byte copies of the official DATASUS `.dbc` files, recorded with SHA-256 checksums and fetch timestamps. This guarantees every study can audit or replicate official Ministry of Health / TabNet numbers against untouched source files.
 2. **Tier 2 — Versioned Harmonized Views / Parquet:** Pre-built Parquet files (or SQL/DuckDB views defined over Parquet) generated by an **open-source, deterministic, versioned pipeline** (e.g., `v1`), applying *only* lossless structural harmonization. Researchers can cite the exact schema version in their Methods section, inspect the transformation rules in Git, or switch to Tier 1 raw files with one argument.
@@ -274,20 +326,53 @@ Publishing pre-cleaned data on the HEA-0002 GCS mirror can solve multi-year sche
 Each backend implements two internal S3 methods:
 
 1. `backend_resolve(backend, spec)` builds the remote URL or object path for a single `(system, dataset, year, month, state)` unit.
-2. `backend_fetch(backend, remote, dest)` downloads via `curl` in binary mode to `paste0(dest, ".tmp")` with timeout and exponential backoff, verifies non-zero size, and atomically renames to `dest`. Failed downloads never leave corrupt files in the cache.
+2. `backend_fetch(backend, remote, dest)` downloads via `curl` in binary mode to `paste0(dest, ".tmp")` with timeout and exponential backoff, verifies non-zero size (and SHA-256 when a manifest is available), and atomically renames to `dest`. Failed downloads never leave corrupt files in the cache.
 
-Remote discovery and listing details for the GCS backend are deferred until HEA-0002's bucket layout is finalized. The GCS endpoint is configurable via `options(brazilhealth.gcs_url = ...)` or `BRAZILHEALTH_GCS_URL`, using zero-auth public HTTPS via `curl`.
+Remote discovery and listing details for the GCS backend are deferred until HEA-0002's bucket layout is finalized. The public mirror endpoint is configurable via `options(brazilhealth.gcs_url = ...)` or `BRAZILHEALTH_GCS_URL`, using zero-auth public HTTPS via `curl`.
 
 ### Local Cache Policy
 
 - **Location:** Resolves in order: `options(brazilhealth.cache_dir)` (set by `bh_cache_dir()`), `BRAZILHEALTH_CACHE_DIR` environment variable, then `tools::R_user_dir("brazilhealth", "cache")`.
-- **Layout:** `<cache>/<system>/<dataset>/<year>/<file>.dbc` so users can inspect or share cached directories cleanly.
+- **Layout:** `<cache>/<system>/<dataset>/<year>/<file>.dbc` (identical to the personal mirror layout so directories can be copied or shared directly).
 - **Provisional-year staleness:** DATASUS publishes recent years as provisional files and replaces them in place when final data are consolidated (typically 12 to 18 months later). Because the cache does not auto-expire files, users re-fetching recent provisional years should pass `cache = "refresh"` or run `bh_cache_clear()`.
 - **Safety:** Never writes to the user's working directory or home directory unless explicitly configured.
 
 ---
 
-## 8. Dependencies, Testing, and Package Hygiene
+## 8. Legal Implications and Researcher Trust
+
+### Legal Considerations for Mirroring Public DATASUS Data
+
+*Note: This is a policy and technical summary of Brazilian open-data precedent, not formal legal counsel.*
+
+**Why mirroring public DATASUS microdata is generally permitted:**
+
+- **Access to Information Law (LAI — Law No. 12.527/2011):** Article 8 mandates proactive public release (*transparência ativa*) of collective-interest government data in open, machine-readable formats with automated access.
+- **Federal Open Data Policy (Decree No. 8.777/2016):** Explicitly promotes free reuse, redistribution, and scientific research over federal open datasets.
+- **Copyright Law (Law No. 9.610/1998, Art. 8, IV):** Official public acts and factual administrative compilations generally fall outside copyright protection.
+- **Established precedent:** Major public mirrors operate openly in Brazil and abroad without legal challenge from the Ministry of Health, including **Base dos Dados** (GCS and BigQuery), **Fiocruz PCDaS**, **healthbR** (Cloudflare R2), and **PySUS** (S3/DuckLake).
+
+**Four compliance guardrails the mirror must follow:**
+
+1. **LGPD privacy boundary (Law No. 13.709/2018):** Health data is sensitive personal data (Art. 5, II). Public DATASUS microdata is pre-anonymized by the Ministry of Health, placing it outside LGPD (Art. 12) only while it remains anonymous. Mirror strictly the official public FTP releases (never restricted nominal data), state in the mirror's README/terms that re-identification attempts are prohibited, and maintain a fast takedown procedure in case the Ministry of Health retracts a file due to an accidental PII leak.
+2. **Attribution and non-endorsement:** Prominently credit **DATASUS / Ministério da Saúde** as the authoritative data source and state clearly that the mirror is an independent community project not affiliated with or endorsed by the Brazilian government.
+3. **Byte-for-byte integrity on Tier 1:** Never modify official `.dbc` files. Redistributing exact, checksummed copies avoids any claim of misrepresenting official statistics.
+4. **Polite upstream sync:** Sync incrementally on a low-concurrency weekly schedule (checking `Last-Modified` and `Content-Length` before downloading) so the mirror reduces load on `ftp.datasus.gov.br` rather than straining it.
+
+### Building Researcher Transparency and Trust
+
+Peer-reviewed researchers will only cite a third-party mirror if they can **audit its provenance and verify its integrity**:
+
+1. **Public cryptographic manifest (`manifest.json` + `SHA256SUMS`):** Every mirrored file records its original `ftp.datasus.gov.br` URL, upstream `Last-Modified` header, UTC fetch timestamp, byte size, and `SHA-256` hash. Any researcher can download one file from the official FTP and confirm bit-for-bit identity in seconds.
+2. **Open-source sync and harmonization pipelines:** Host the FTP sync script and any Tier 2 Parquet build code in a public Git repository with visible CI/job logs so every transformation is auditable.
+3. **Public changelog of silent upstream updates:** Because DATASUS overwrites provisional files in place when consolidating a year, diffing `manifest.json` on each weekly sync automatically publishes a dated changelog (old SHA-256 -> new SHA-256) while GCS Object Versioning retains the prior copy. This gives researchers *better* reproducibility than the official FTP itself.
+4. **Citeable releases (Zenodo DOI):** Mint Zenodo DOIs for major package and schema releases so papers can cite an exact package version, schema version, and mirror snapshot date.
+5. **Built-in package provenance:** Verify downloaded mirror files against `manifest.json` SHA-256 hashes automatically, attach provenance metadata (`source_url`, `sha256`, `fetched_at`, `schema_version`) to returned tibbles, and expose `bh_provenance(df)` for Methods sections.
+6. **Governance document (`TRUST.md`):** Publish a concise one-page policy stating who maintains the mirror, what is never altered, how takedowns and upstream corrections are handled, and a live badge showing the last successful sync.
+
+---
+
+## 9. Dependencies, Testing, and Package Hygiene
 
 ### Dependency Footprint
 
@@ -303,9 +388,11 @@ Keep `Imports` lean so binary builds on r-universe stay fast across Linux, macOS
 - **Contract tests for edge cases:**
   - Binary-safe download and `.dbc` vs. `.DBC` uppercase fallback on FTP
   - Atomic cache cleanup on interrupted or failed downloads
+  - Personal mirror read-through and write-through (`bh_mirror()`), plus fail-fast offline mode (`cache = "local"`)
+  - SHA-256 manifest verification when fetching from the public mirror
   - Multi-year schema drift and column alias binding (e.g., SIM pre-1996 + post-1996)
   - CP1252 to UTF-8 conversion and lossless `IDADE` decoding
-  - `source = "auto"` fallback from GCS to FTP
+  - `source = "auto"` fallback from public mirror to FTP
 - **Opt-in live smoke tests:** Gated behind `BRAZILHEALTH_LIVE_TESTS=true` in a scheduled GitHub Actions workflow to detect upstream DATASUS FTP layout changes early.
 
 ### License Cleanup
@@ -314,18 +401,19 @@ Keep `Imports` lean so binary builds on r-universe stay fast across Linux, macOS
 
 ---
 
-## 9. Implementation Roadmap
+## 10. Implementation Roadmap
 
-1. **Milestone 1 — Layer 1 Engine & SIM (v0.2.0):** Package rename, pluggable `ftp` + `gcs` backend, XDG cache, `bh_fetch()`, declarative schema engine, `bh_mortality()`, `bh_dictionary()`, `bh_states()`, `bh_municipalities()`, offline test suite, and r-universe publication.
+1. **Milestone 1 — Layer 1 Engine, Personal Mirror & SIM (v0.2.0):** Package rename, pluggable `ftp` + `gcs` backend, XDG cache, `bh_mirror()`, `bh_fetch()`, `cache = "local"` fail-fast mode, declarative schema engine, `bh_mortality()`, `bh_dictionary()`, `bh_provenance()`, `bh_states()`, `bh_municipalities()`, offline test suite, and r-universe publication.
 2. **Milestone 2 — SINASC & SIH (v0.3.0):** Add `bh_births()` and `bh_hospitalizations()` with multi-month download progress and memory-safe column selection.
 3. **Milestone 3 — CNES & SIA (v0.4.0):** Add `bh_facilities()` and `bh_outpatient()`, including large-file handling guidance for SIA.
-4. **Milestone 4 — HEA-0002 GCS Mirror & Vignettes (v1.0.0):** Enable `gcs` backend against Tier 1 raw `.dbc` (and optional Tier 2 harmonized Parquet via `arrow` if published), and ship English-first researcher vignettes.
+4. **Milestone 4 — HEA-0002 Public Mirror & Vignettes (v1.0.0):** Enable public mirror backend with SHA-256 manifest verification (Tier 1 raw `.dbc`, plus optional Tier 2 harmonized Parquet via `arrow`), publish `TRUST.md` and Zenodo DOI, and ship English-first researcher vignettes.
 
 ---
 
-## 10. Open Questions for Daniela
+## 11. Open Questions for Daniela
 
 1. **Package name:** Confirm `brazilhealth` (or pick `pubhealthbr` / `epidemiobr` / another name), and confirm whether the GitHub repo should stay `danicat/datasus` or be renamed to match.
 2. **Function prefix:** Prefer the uniform `bh_*()` prefix across all functions, or verb-first loaders (`fetch_dbc()` + `read_mortality()`)?
-3. **HEA-0002 publication tiers:** Should HEA-0002 start with Tier 1 (immutable raw `.dbc` mirror) only, or also plan Tier 2 (versioned harmonized Parquet views) in the same project?
-4. **License:** Harmonize on `GPL-3` across all files, or relicense the ground-up rewrite under `MIT`?
+3. **Public mirror hosting strategy (HEA-0002):** Pursue the Google Cloud Public Datasets Program, pair GCS sync with Cloudflare R2 (`$0` egress) for public reads, or run direct GCS with hard budget caps?
+4. **HEA-0002 publication tiers:** Start with Tier 1 (immutable raw `.dbc` mirror + SHA-256 manifest) only, or also build Tier 2 (versioned harmonized Parquet views) in the same project?
+5. **License:** Harmonize on `GPL-3` across all files, or relicense the ground-up rewrite under `MIT`?
