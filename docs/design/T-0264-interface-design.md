@@ -10,7 +10,7 @@
 
 **Recommendation:** Rebuild the package under an internationally recognizable, CRAN-safe name (`brazilhealth`, proposed) using an explicit **two-layer architecture**:
 
-- **Layer 1 (Distribution):** A thin, binary-safe downloader and local cache (`bh_fetch()`) that eliminates FTP and Windows corruption bugs, resolves files through a configurable cache directory (`bh_cache_dir()`) and vendor-neutral ordered source chain (`bh_sources()`), and returns raw `.dbc` file paths with provenance metadata or untouched tibbles.
+- **Layer 1 (Distribution):** A thin, binary-safe downloader and local cache (`bh_fetch()`) that eliminates FTP and Windows corruption bugs, resolves files through a configurable cache directory (`bh_cache_dir()`) and vendor-neutral ordered source chain (`bh_sources()`), and returns raw `.dbc` file paths with provenance metadata so callers can pass them directly to `read.dbc::read.dbc()` or Layer 2.
 - **Layer 2 (Harmonization):** English-first, tidyverse-friendly loaders (`bh_mortality()`, `bh_births()`, `bh_hospitalizations()`, `bh_facilities()`, `bh_outpatient()`) that auto-fetch via Layer 1 by default (with explicit fail-fast offline support) and harmonize columns using declarative, era-aware schema tables.
 - **Public Mirror (HEA-0002):** Publish an immutable Tier 1 raw `.dbc` archive with SHA-256 manifests (using an egress-safe hosting setup so maintainer costs stay predictable), with optional versioned Tier 2 harmonized Parquet views deferred outside the v1 R package API contract.
 
@@ -100,9 +100,11 @@ The package covers the five core SUS microdata systems plus IBGE geographic refe
 
 ### Phased Delivery
 
-- **Phase 1 (Layer 1 + Annual Systems):** Pluggable backend (`mirror` + `ftp` + local/HTTPS sources), XDG cache, `bh_fetch()`, declarative schema engine, `bh_mortality()` (SIM), `bh_births()` (SINASC), `bh_dictionary()`, `bh_states()`, `bh_municipalities()`.
-- **Phase 2 (Monthly Hospital & Facility Systems):** `bh_hospitalizations()` (SIH), `bh_facilities()` (CNES), multi-month download progress with `cli`.
-- **Phase 3 (Outpatient & Public Mirror Wiring):** `bh_outpatient()` (SIA) and wiring the `"mirror"` backend to the HEA-0002 mirror once its bucket layout and file format are finalized.
+- **Phase 1 (v0.2.0 — Layer 1 & Annual Systems):** Pluggable backend (`mirror` + `ftp` + local/HTTPS sources), XDG cache, `bh_fetch()`, declarative schema engine, `bh_mortality()` (SIM), `bh_births()` (SINASC), `bh_dictionary()`, `bh_states()`, `bh_municipalities()`.
+- **Phase 2 (v0.3.0 — Monthly Hospital & Facility Systems):** `bh_hospitalizations()` (SIH), `bh_facilities()` (CNES), multi-month download progress with `cli`, and memory-safe column selection.
+- **Phase 3 (v1.0.0 — Outpatient System & Public Mirror Wiring):** `bh_outpatient()` (SIA), wiring the `"mirror"` backend to the finalized HEA-0002 public mirror with SHA-256 verification, `TRUST.md`, Zenodo DOI, and English-first vignettes.
+
+See Section 10 for the full milestone checklist.
 
 ---
 
@@ -140,12 +142,11 @@ Two clean options avoid stuttering the full package name `brazilhealth`:
 ```r
 bh_fetch(system = c("sim", "sinasc", "sih", "cnes", "sia"),
          years, months = NULL, states = "all", dataset = NULL,
-         sources = bh_sources(), cache = c("use", "refresh", "local", "none"),
-         read = FALSE)
+         sources = bh_sources(), cache = c("use", "refresh", "local", "none"))
 ```
 
 - Always fetches Tier 1 raw `.dbc` files in binary mode via `curl` with retries, `.dbc`/`.DBC` case fallback, and atomic `.tmp` rename.
-- Returns a **provenance tibble** (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) when `read = FALSE` (default, bypassing `read.dbc` entirely), or the raw, untouched tibble from `read.dbc::read.dbc()` when `read = TRUE`. Because `bh_fetch()` returns provenance as a standard tibble, researchers can save it directly for their Methods section without relying on custom tibble attributes that `dplyr` verbs silently strip.
+- Always returns a **provenance tibble** (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) with one row per resolved `.dbc` file, bypassing `read.dbc` entirely. Researchers can pass `files$path` directly to `read.dbc::read.dbc()` for untouched raw access and save the provenance tibble for their Methods section without relying on custom tibble attributes that `dplyr` verbs silently strip. Layer 2 consumes this same provenance tibble row by row so per-file partition `state` and filenames are preserved for normalization and diagnostics.
 - **Provenance on cache and local/NFS hits:** Remote downloads write an atomic JSON sidecar (`<file>.dbc.meta.json`) beside the cached `.dbc` file so subsequent cache hits preserve `source`, `source_url`, `sha256`, and `fetched_at`. On cold cache hits without a sidecar (for example, manually copied `.dbc` files) or read-only local/NFS hits from `bh_sources()`, `bh_fetch()` computes `sha256` from the file on disk and returns typed `NA` for `source_url` (`NA_character_`) and `fetched_at` (`as.POSIXct(NA_real_, tz = "UTC")`) rather than guessing from filesystem `mtime`.
 - **National SIM sub-datasets (`fetal`, `infant`, `maternal`, `external`):** DATASUS publishes these as national files (`DOFET`, `DOINF`, `DOMAT`, `DOEXT`) rather than per-state files. `bh_fetch()` downloads the national file once (`state = "BR"` in the provenance tibble) and warns if a caller explicitly passes a subset of `states`.
 
@@ -258,23 +259,22 @@ Each system ships an internal schema table (also exposed directly via `bh_dictio
 
 ### Lookup Chain and Personal Mirror Support
 
-Model every fetch as a cache check followed by an ordered, vendor-neutral `sources` chain. In v1, both Layer 1 (`bh_fetch()`) and Layer 2 (`bh_mortality()`, etc.) read exclusively from **Tier 1 immutable raw `.dbc` files**; `bh_fetch(..., read = FALSE)` returns file paths and provenance without invoking `read.dbc`:
+Model every fetch as a cache check followed by an ordered, vendor-neutral `sources` chain. In v1, both Layer 1 (`bh_fetch()`) and Layer 2 (`bh_mortality()`, etc.) read exclusively from **Tier 1 immutable raw `.dbc` files**. `bh_fetch()` returns a provenance tibble (one row per resolved file) without invoking `read.dbc`; Layer 2 routes through that provenance tibble to call `read.dbc` per file while preserving partition `state` and filenames:
 
 ```mermaid
 flowchart LR
     U1["Layer 1: bh_fetch()"] --> C{"1. Writable cache?<br/>bh_cache_dir()"}
-    C -- Hit --> F["Resolved .dbc path"]
+    C -- Hit --> F["Resolved .dbc paths"]
     C -- Miss --> S["2. Ordered bh_sources()<br/>default: c('mirror', 'ftp')"]
     S -- "Local/NFS dir" --> F
     S -- "Public Mirror (Tier 1 .dbc)<br/>or custom HTTPS" --> A["Atomic write to cache<br/>+ SHA-256 + sidecar"]
     S -- "DATASUS FTP" --> A
     A --> F
-    F -- "read = FALSE" --> PROV["Provenance tibble<br/>(paths, URLs, SHA-256)"]
-    F -- "read = TRUE" --> R1["read.dbc (.dbc)"]
-    R1 --> RAW["Raw tibble"]
+    F --> PROV["Provenance tibble<br/>(path, state, source_url, SHA-256)"]
 
     U2["Layer 2: bh_mortality(), etc."] --> U1
-    RAW --> N["Declarative schema normalizer<br/>UTF-8, types, aliases, state, lang, labels"]
+    PROV -- "Layer 2" --> R1["Per-file read.dbc (.dbc)<br/>(retains partition state & filename)"]
+    R1 --> N["Declarative schema normalizer<br/>UTF-8, types, aliases, state, lang, labels"]
     N --> T["Harmonized tibble"]
 ```
 
@@ -377,7 +377,7 @@ Peer-reviewed researchers will only cite a third-party mirror if they can **audi
 2. **Open-source sync and harmonization pipelines:** Host the FTP sync script and any Tier 2 Parquet build code in a public Git repository with visible CI/job logs so every transformation is auditable.
 3. **Public changelog of silent upstream updates:** Because DATASUS overwrites provisional files in place when consolidating a year, diffing `manifest.json` on each weekly sync automatically publishes a dated changelog (old SHA-256 -> new SHA-256) while GCS Object Versioning retains the prior copy. This gives researchers *better* reproducibility than the official FTP itself.
 4. **Citeable releases (Zenodo DOI):** Mint Zenodo DOIs for major package and schema releases so papers can cite an exact package version, schema version, and mirror snapshot date.
-5. **Built-in package provenance:** Verify downloaded mirror files against `manifest.json` SHA-256 hashes automatically, and return full provenance (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) directly as a standard tibble from `bh_fetch(..., read = FALSE)` so researchers can save it alongside their scripts for Methods sections without risking attribute loss in `dplyr` pipelines.
+5. **Built-in package provenance:** Verify downloaded mirror files against `manifest.json` SHA-256 hashes automatically, and return full provenance (`system`, `dataset`, `year`, `month`, `state`, `path`, `source`, `source_url`, `sha256`, `fetched_at`) directly as a standard tibble from `bh_fetch()` so researchers can save it alongside their scripts for Methods sections without risking attribute loss in `dplyr` pipelines.
 6. **Governance document (`TRUST.md`):** Publish a concise one-page policy stating who maintains the mirror, what is never altered, how takedowns and upstream corrections are handled, and a live badge showing the last successful sync.
 
 ---
@@ -388,7 +388,7 @@ Peer-reviewed researchers will only cite a third-party mirror if they can **audi
 
 Keep `Imports` lean so binary builds on r-universe stay fast across Linux, macOS, and Windows:
 
-- **`Imports`:** `read.dbc (>= 1.2.0)`, `tibble`, `curl`, `cli`, `rlang`, `vctrs`, `tools`, `utils`
+- **`Imports`:** `read.dbc (>= 1.2.0)`, `tibble`, `curl`, `cli (>= 3.4.0)`, `jsonlite`, `rlang`, `vctrs`, `tools`, `utils` (`cli (>= 3.4.0)` provides `cli::hash_file_sha256()` on R 4.1+ alongside progress and diagnostics; `jsonlite` parses `manifest.json` and `.meta.json` sidecars)
 - **`Suggests`:** `dplyr`, `testthat (>= 3.0.0)`, `withr`, `knitr`, `rmarkdown`
 - **Minimum R version:** `R (>= 4.1.0)` (matches current `DESCRIPTION` and enables native pipe `|>`).
 
@@ -414,10 +414,9 @@ Keep `Imports` lean so binary builds on r-universe stay fast across Linux, macOS
 
 ## 10. Implementation Roadmap
 
-1. **Milestone 1 — Layer 1 Engine, Source Chain & SIM (v0.2.0):** Package rename, pluggable `mirror` + `ftp` + local/HTTPS source chain (`bh_sources()`), XDG cache (`bh_cache_dir()`), `bh_fetch()` provenance tibble, fail-fast offline mode (`cache = "local"` and `options(brazilhealth.offline = TRUE)`), declarative schema engine, `bh_mortality()`, `bh_dictionary()`, `bh_states()`, `bh_municipalities()`, offline test suite, and r-universe publication.
-2. **Milestone 2 — SINASC & SIH (v0.3.0):** Add `bh_births()` and `bh_hospitalizations()` with multi-month download progress and memory-safe column selection.
-3. **Milestone 3 — CNES & SIA (v0.4.0):** Add `bh_facilities()` and `bh_outpatient()`, including large-file handling guidance for SIA.
-4. **Milestone 4 — HEA-0002 Public Mirror & Vignettes (v1.0.0):** Enable public mirror backend with SHA-256 manifest verification (Tier 1 raw `.dbc`), publish `TRUST.md` and Zenodo DOI, and ship English-first researcher vignettes. (Optional Tier 2 Parquet support in Layer 2 remains post-v1 pending the HEA-0002 decision.)
+1. **Phase 1 — Layer 1 Engine, Source Chain & Annual Systems: SIM + SINASC (v0.2.0):** Package rename, pluggable `mirror` + `ftp` + local/HTTPS source chain (`bh_sources()`), XDG cache (`bh_cache_dir()`), `bh_fetch()` provenance tibble, fail-fast offline mode (`cache = "local"` and `options(brazilhealth.offline = TRUE)`), declarative schema engine, `bh_mortality()`, `bh_births()`, `bh_dictionary()`, `bh_states()`, `bh_municipalities()`, offline test suite, and r-universe publication.
+2. **Phase 2 — Monthly Hospital & Facility Systems: SIH + CNES (v0.3.0):** Add `bh_hospitalizations()` and `bh_facilities()` with multi-month download progress (`cli`) and memory-safe column selection.
+3. **Phase 3 — Outpatient System (SIA), HEA-0002 Public Mirror & Vignettes (v1.0.0):** Add `bh_outpatient()` with large-file handling guidance, wire the `"mirror"` backend to the finalized HEA-0002 public mirror with SHA-256 manifest verification (Tier 1 raw `.dbc`), publish `TRUST.md` and a Zenodo DOI, and ship English-first researcher vignettes. (Optional Tier 2 Parquet support in Layer 2 remains post-v1 pending the HEA-0002 decision.)
 
 ---
 

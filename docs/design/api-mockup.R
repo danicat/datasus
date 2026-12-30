@@ -77,10 +77,12 @@ bh_validate_cache_dir <- function(path, label = "path") {
 # =============================================================================
 
 # Binary-safe downloader and cache wrapper over bh_cache_dir() and ordered
-# bh_sources(). Always fetches Tier 1 immutable raw .dbc files. Returns a
+# bh_sources(). Always fetches Tier 1 immutable raw .dbc files and returns a
 # provenance tibble (system, dataset, year, month, state, path, source,
-# source_url, sha256, fetched_at) when read = FALSE (bypassing read.dbc), or
-# the untouched raw tibble from read.dbc::read.dbc() when read = TRUE.
+# source_url, sha256, fetched_at) with one row per resolved file, bypassing
+# read.dbc. Callers can pass files$path directly to read.dbc::read.dbc(), and
+# Layer 2 consumes this provenance tibble per row so partition `state` and
+# filenames are preserved.
 # Remote downloads write a <file>.dbc.meta.json sidecar in bh_cache_dir() so
 # warm cache hits preserve source_url and fetched_at; cold cache hits without
 # a sidecar and read-only local/NFS hits return typed NA for source_url and
@@ -97,8 +99,7 @@ bh_fetch <- function(
   states = "all",
   dataset = NULL,
   sources = bh_sources(),
-  cache = c("use", "refresh", "local", "none"),
-  read = FALSE
+  cache = c("use", "refresh", "local", "none")
 ) {
   system <- match.arg(system)
   cache <- bh_resolve_cache_mode(cache)
